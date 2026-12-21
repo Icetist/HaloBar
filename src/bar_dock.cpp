@@ -10,6 +10,7 @@
 #include <cwctype>
 
 #include "glyphs.h"
+#include "report.h"
 #include "tray.h"
 
 namespace {
@@ -84,7 +85,7 @@ void Bar::DrawDock(const Theme& t) { // the apps in the dock: wegX and wegS (Dra
         }
         float grow = ui.SmoothFrom(id + 1, 1, 0, 14); // a new app opens up its slot
         float w = wegW[(size_t)slot];
-        float sx = ui.Smooth(id + 2, wegX[(size_t)slot], 22); // the others slide when apps come and go
+        float sx = ui.Smooth(id + 2, wegX[(size_t)slot], 22, kPosEps); // the others slide when apps come and go
         bool held = dragging && i == dragFrom;
         if (held) sx = (std::clamp)(Along(input.mouse) - w / 2, wegX[0], wegX[(size_t)n - 1]); // the held one follows the mouse, kept inside the dock
         D2D1_RECT_F r = Vert() ? Rect(wegR.left, sx, kWegH, w) : Rect(sx, rowTop, w, kWegH);
@@ -210,19 +211,50 @@ void Bar::DrawDock(const Theme& t) { // the apps in the dock: wegX and wegS (Dra
         }
     }
     bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
-    if (clicked >= 0 && shift) tasks->Launch(clicked, ctrl); // as windows: shift+click a new window, ctrl+shift+click one as administrator
-    else if (clicked >= 0) tasks->Click(clicked);
+    if (clicked >= 0 && shift) After({.what = Do::Launch, .key = apps[clicked].key, .admin = ctrl}); // as windows: shift+click a new window, ctrl+shift+click one as administrator
+    else if (clicked >= 0) After({.what = Do::Click, .key = apps[clicked].key});
     if (launched >= 0 && !apps[launched].wins.empty()) { // middle click closes its window: the one used last
         const TaskWin* last = &apps[launched].wins[0];
         for (const auto& w : apps[launched].wins)
             if (w.used > last->used) last = &w;
         PostMessageW(last->hwnd, WM_SYSCOMMAND, SC_CLOSE, 0); // as its own close button: the app may still ask to save
     } else if (launched >= 0) {
-        tasks->Launch(launched); // nothing open: middle click starts it
+        After({.what = Do::Launch, .key = apps[launched].key}); // nothing open: middle click starts it
     }
     if (sheet >= 0) {
         menuApp = apps[sheet].key;
         PostMessageW(hwnd, WM_APP_MENU, 4, 0); // a menu runs its own loop: after the frame
+    }
+}
+
+void Bar::After(DockAct act) {
+    dockActs.push_back(std::move(act));
+    PostMessageW(hwnd, WM_APP_DOCKACT, 0, 0); // the first to arrive takes them all, the rest find nothing
+}
+
+void Bar::RunDockActs() {
+    std::vector<DockAct> acts;
+    acts.swap(dockActs);
+    for (auto& d : acts) {
+        if (d.what == Do::Show) Tasks::Activate(d.win);
+        else if (d.what == Do::Recent) Tasks::Open(std::move(d.pidl), L""); // by pidl, so files with no path still open
+        else if (d.what == Do::Pill) PillAct(d.pill, d.button);
+        else if (d.what == Do::Open) ShellExecuteW(nullptr, L"open", d.key.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else if (d.what == Do::Copy && sys::CopyText(d.key)) netCopied = d.button, Redraw(); // its button says so
+        else if (d.what == Do::Workspace) (lead ? lead : this)->wsWatch.Focus(d.button);
+        else if (d.what == Do::NewDesktop) NewDesktop();
+        else if (d.what == Do::Icon) ReadCustom(d.key, (UINT)d.button), Redraw();
+        const TaskApp* a = FindApp(d.key); // looked up afresh each time: pinning moves the list
+        if (!a) continue; // its app went meanwhile, or the act needed none
+        int i = (int)(a - tasks->Apps().data());
+        switch (d.what) {
+        case Do::Click: tasks->Click(i); break;
+        case Do::Launch: tasks->Launch(i, d.admin); break;
+        case Do::Pin: tasks->Pin(i); break;
+        case Do::Unpin: tasks->Unpin(i); break;
+        case Do::CloseAll: tasks->CloseAll(i); break;
+        default: break;
+        }
     }
 }
 
@@ -286,7 +318,6 @@ void Bar::DrawSheet(const Theme& t, ID2D1Geometry* shape) {
     float tall = SheetRise(), alpha = anim::Clamp01((rise - 30) / (tall - 30)); // contents fade in only once the island has room for them
     if (alpha <= 0.01f) return;
     rt->PushLayer(D2D1::LayerParameters(pill, shape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), alpha), nullptr);
-    int ai = (int)(a - tasks->Apps().data());
     float x0 = W / 2 - kSheetW / 2 + 18, x1 = W / 2 + kSheetW / 2 - 18, y = pill.top + CallH() + 16;
 
     DrawApp(a, Rect(x0, y, 26, 26), 1, t); // who it is
@@ -354,21 +385,17 @@ void Bar::DrawSheet(const Theme& t, ID2D1Geometry* shape) {
 
     if (close) PostMessageW(close, WM_SYSCOMMAND, SC_CLOSE, 0); // as its own close button: the app may still ask to save
     if (openRecent >= 0) { // the file itself, with whatever opens it: as clicking it in a jump list
-        SHELLEXECUTEINFOW ex = {sizeof(ex)};
-        ex.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_ASYNCOK; // by pidl, so files with no path still open; async keeps the frame quick
-        ex.lpIDList = (void*)sheetRecent[openRecent].pidl.data();
-        ex.nShow = SW_SHOWNORMAL;
-        ShellExecuteExW(&ex);
+        After({.what = Do::Recent, .pidl = sheetRecent[openRecent].pidl});
         SetSheet(L"");
         return;
     }
     if (activate) {
-        Tasks::Activate(activate);
+        After({.what = Do::Show, .win = activate});
         SetSheet(L"");
     }
-    if (picked == 0) tasks->Launch(ai), SetSheet(L"");
-    else if (picked == 1) a->pinned ? tasks->Unpin(ai) : tasks->Pin(ai);
-    else if (picked == 2) tasks->CloseAll(ai), SetSheet(L"");
+    if (picked == 0) After({.what = Do::Launch, .key = a->key}), SetSheet(L"");
+    else if (picked == 1) After({.what = a->pinned ? Do::Unpin : Do::Pin, .key = a->key});
+    else if (picked == 2) After({.what = Do::CloseAll, .key = a->key}), SetSheet(L"");
 }
 
 void Bar::ReadRecent(const TaskApp& a) { // windows keeps each app's recent files by its app id: the same list its jump list shows

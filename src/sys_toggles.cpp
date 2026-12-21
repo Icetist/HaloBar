@@ -222,6 +222,48 @@ bool BuildNight(bool on, uint64_t prevStamp, std::vector<uint8_t>& b) { // fresh
     return b.size() == (on ? kNightOnLen : kNightOffLen); // a wrong length means a field came out a different width
 }
 
+// ---- hdr ----
+
+template <typename T>
+void Address(T& ask, DISPLAYCONFIG_DEVICE_INFO_TYPE type, const DISPLAYCONFIG_PATH_INFO& p) { // which question, about which screen
+    ask.header.type = type;
+    ask.header.size = sizeof(ask);
+    ask.header.adapterId = p.targetInfo.adapterId;
+    ask.header.id = p.targetInfo.id;
+}
+
+bool HdrState(const DISPLAYCONFIG_PATH_INFO& p, bool& on, bool& own) { // false if this screen can't; own: windows has an hdr switch apart from wide color (24h2+)
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 now{};
+    Address(now, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, p);
+    own = DisplayConfigGetDeviceInfo(&now.header) == ERROR_SUCCESS;
+    if (own) {
+        on = now.highDynamicRangeUserEnabled != 0;
+        return now.highDynamicRangeSupported && !now.advancedColorLimitedByPolicy;
+    }
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO old{}; // before 24h2, where hdr was all it meant; later it counts wide color screens as well
+    Address(old, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, p);
+    if (DisplayConfigGetDeviceInfo(&old.header) != ERROR_SUCCESS) return false;
+    on = old.advancedColorEnabled != 0;
+    return old.advancedColorSupported && !old.advancedColorForceDisabled;
+}
+
+template <typename F>
+bool EachHdrPath(F f) { // every active screen that can show hdr; false if there is none
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return false;
+    bool any = false;
+    for (UINT32 i = 0; i < np; ++i) {
+        bool on = false, own = false;
+        if (!HdrState(paths[i], on, own)) continue;
+        any = true;
+        f(paths[i], on, own);
+    }
+    return any;
+}
+
 }
 
 // ---- hotspot ----
@@ -412,6 +454,41 @@ bool SetNightLight(bool on) {
         return false;
     }
     return ReadNight(back) && back == next; // read back, the shell may have raced us
+}
+
+// ---- hdr ----
+
+bool HdrCan() {
+    return EachHdrPath([](const DISPLAYCONFIG_PATH_INFO&, bool, bool) {});
+}
+
+bool Hdr() {
+    bool all = true;
+    const bool any = EachHdrPath([&](const DISPLAYCONFIG_PATH_INFO&, bool on, bool) { all = all && on; });
+    return any && all;
+}
+
+bool SetHdr(bool on) {
+    bool ok = true;
+    const bool any = EachHdrPath([&](const DISPLAYCONFIG_PATH_INFO& p, bool now, bool own) {
+        if (now == on) return; // left alone: each switch blinks the screen
+        LONG err = ERROR_SUCCESS;
+        if (own) {
+            DISPLAYCONFIG_SET_HDR_STATE set{};
+            Address(set, DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE, p);
+            set.enableHdr = on ? 1 : 0;
+            err = DisplayConfigSetDeviceInfo(&set.header);
+        } else {
+            DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE set{};
+            Address(set, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, p);
+            set.enableAdvancedColor = on ? 1 : 0;
+            err = DisplayConfigSetDeviceInfo(&set.header);
+        }
+        if (err == ERROR_SUCCESS) return;
+        OutputDebugStringW(L"[toggles] hdr switch refused\n");
+        ok = false; // the other screens still get their turn
+    });
+    return any && ok;
 }
 
 // ---- launchers ----

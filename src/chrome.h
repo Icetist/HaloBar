@@ -12,7 +12,7 @@
 // the chrome look's metal: liquid chrome, as on the site. its body is the flowing metal darkened so words read on it; a ring of it at full
 // brightness runs inside the edge; a still band of light lies along the top. drawn in passes like starfall's sky: the still parts bake into the
 // caller's layer, the metal flows only while the panel is open (the caller keeps ~20 fps for it), and everything else holds it still at t 0.
-// a copy of astraeus' chrome.h on this canvas' calls (no kept tessellation here): port changes by hand
+// a copy of astraeus' chrome.h on this canvas' calls: port changes by hand
 namespace chrome {
 
 constexpr float kHue = 222; // a cool steel, faintly blue like real chrome under daylight
@@ -76,13 +76,13 @@ inline void MetalUnder(Canvas& c, const D2D1_RECT_F& r, float radius, float t, f
     float w = r.right - r.left, h = r.bottom - r.top;
     liquid::Graph* g = Liquid(c, w, h, t);
     if (!g) { // no effects here: plain steel, still a body
-        if (geo) c.FillGeoV(geo, r, Steel(0.20f, alpha), Steel(0.07f, alpha));
+        if (geo) c.FillGeoV(geo, r, Steel(0.20f, alpha), Steel(0.07f, alpha), true);
         else c.FillV(r, radius, Steel(0.20f, alpha), Steel(0.07f, alpha));
         return;
     }
     ComPtr<ID2D1ImageBrush> b = liquid::Brush(g->dc, liquid::Dim(*g), r, alpha);
     if (!b) return;
-    if (geo) c.Target()->FillGeometry(geo, b.Get());
+    if (geo) c.FillGeo(geo, b.Get(), true); // the panel's shape is kept frame to frame: its tessellation is cached
     else c.Target()->FillRoundedRectangle({r, radius, radius}, b.Get());
 }
 
@@ -115,9 +115,9 @@ inline void MetalOver(Canvas& c, const D2D1_RECT_F& r, float radius, float alpha
     float bh = (std::min)(h * (h < kPillMinH ? 0.5f : 0.3f), kBandH);
     D2D1_RECT_F band = {r.left, r.top, r.right, r.top + bh};
     Color lit = kWhite.Alpha(kBandA * alpha), none = kWhite.Alpha(0);
-    if (geo) c.FillGeoV(geo, band, lit, none);
+    if (geo) c.FillGeoV(geo, band, lit, none, true);
     else c.FillV(band, radius, lit, none);
-    if (geo) c.StrokeGeo(geo, kWhite.Alpha(kRimLowA * alpha), 1.0f);
+    if (geo) c.StrokeGeo(geo, kWhite.Alpha(kRimLowA * alpha), 1.0f, true);
     else c.Stroke(r, radius, kWhite.Alpha(kRimLowA * alpha), 1.0f);
 }
 

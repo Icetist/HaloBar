@@ -10,11 +10,43 @@ using Microsoft::WRL::ComPtr;
 
 namespace sys {
 
+namespace {
+
+std::wstring IdOf(IMMDevice* device) { // empty when it won't say
+    LPWSTR raw = nullptr;
+    std::wstring id = SUCCEEDED(device->GetId(&raw)) && raw ? raw : L"";
+    CoTaskMemFree(raw);
+    return id;
+}
+
+bool Alive(IAudioEndpointVolume* vol) { // a device unplugged and back has the same id, but the old interface is dead
+    BOOL m = FALSE;
+    return vol && SUCCEEDED(vol->GetMute(&m));
+}
+
+bool Bind(IMMDevice* device, std::wstring id, ComPtr<IAudioEndpointVolume>& vol, std::wstring& bound) { // true when it's a new hold; vol stays null when it fails
+    if (!id.empty() && id == bound && Alive(vol.Get())) return false; // the same default as last time: activating again is the slow part
+    vol.Reset();
+    bound.clear();
+    if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, reinterpret_cast<void**>(vol.GetAddressOf())))) {
+        vol.Reset(); // Activate may leave junk on failure
+        OutputDebugStringW(L"[sys] IAudioEndpointVolume activation failed\n");
+        return false;
+    }
+    bound = std::move(id);
+    return true;
+}
+
+}
+
 struct AudioDev::Impl {
     EDataFlow flow = eRender; // speakers or mic
     ComPtr<IMMDeviceEnumerator> devEnum; // created once, reused across refreshes
     ComPtr<IAudioEndpointVolume> vol; // null until Refresh succeeds
     std::wstring id; // the endpoint vol belongs to: an unchanged default keeps it
+    ComPtr<IAudioEndpointVolume> talk; // a mic's communications default when it's another device: what calls and chat apps listen to
+    std::wstring talkId; // the endpoint talk belongs to
+    unsigned binds = 0; // how many times vol was taken hold of
 };
 
 AudioDev::AudioDev(int flow) { // int keeps mmdeviceapi out of the header
@@ -56,27 +88,24 @@ bool AudioDev::Refresh() { // rebind to current default device
     HRESULT hr = impl->devEnum->GetDefaultAudioEndpoint(impl->flow, eConsole, &device); // eConsole = what the volume flyout shows
     if (FAILED(hr) || !device) { // no device plugged in
         impl->vol.Reset(), impl->id.clear();
+        impl->talk.Reset(), impl->talkId.clear();
         return false;
     }
-    LPWSTR raw = nullptr;
-    std::wstring id = SUCCEEDED(device->GetId(&raw)) && raw ? raw : L"";
-    CoTaskMemFree(raw);
-    if (impl->vol && !id.empty() && id == impl->id) return true; // the same default as last time: activating again is the slow part
-    impl->vol.Reset(); // drop old endpoint, the default changed
-    impl->id = id;
-    hr = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr,
-                          reinterpret_cast<void**>(impl->vol.GetAddressOf()));
-    if (FAILED(hr)) {
-        impl->vol.Reset(); // Activate may leave junk on failure
-        OutputDebugStringW(L"[sys] IAudioEndpointVolume activation failed\n");
-        return false;
-    }
-    return true;
+    const std::wstring id = IdOf(device.Get());
+    if (Bind(device.Get(), id, impl->vol, impl->id)) ++impl->binds;
+    ComPtr<IMMDevice> calls;
+    std::wstring callsId;
+    if (impl->flow == eCapture && SUCCEEDED(impl->devEnum->GetDefaultAudioEndpoint(eCapture, eCommunications, &calls)) && calls) callsId = IdOf(calls.Get());
+    if (!callsId.empty() && callsId != id) Bind(calls.Get(), callsId, impl->talk, impl->talkId); // a headset set for calls only: muting just the other mic left it live
+    else impl->talk.Reset(), impl->talkId.clear();
+    return impl->vol != nullptr;
 }
 
 bool AudioDev::Ready() const {
     return impl && impl->vol; // false after device unplug until Refresh
 }
+
+unsigned AudioDev::Binds() const { return impl ? impl->binds : 0; }
 
 float AudioDev::Level() const {
     if (!Ready()) return 0.0f;
@@ -92,13 +121,16 @@ void AudioDev::SetLevel(float level) {
         OutputDebugStringW(L"[sys] SetMasterVolumeLevelScalar failed\n");
         return;
     }
-    if (v > 0.0f && Muted()) SetMuted(false); // raising volume unmutes, like the windows flyout
+    BOOL m = FALSE;
+    if (v > 0.0f && SUCCEEDED(impl->vol->GetMute(&m)) && m) SetMuted(false); // raising volume unmutes, like the windows flyout
 }
 
 bool AudioDev::Muted() const {
     if (!Ready()) return false;
     BOOL m = FALSE;
     if (FAILED(impl->vol->GetMute(&m))) return false;
+    BOOL t = TRUE;
+    if (impl->talk && SUCCEEDED(impl->talk->GetMute(&t)) && !t) return false; // muted only when both are: a live call mic counts as live
     return m != FALSE; // win32 BOOL -> bool
 }
 
@@ -106,6 +138,9 @@ void AudioDev::SetMuted(bool muted) {
     if (!Ready()) return;
     if (FAILED(impl->vol->SetMute(muted ? TRUE : FALSE, nullptr))) {
         OutputDebugStringW(L"[sys] SetMute failed\n");
+    }
+    if (impl->talk && FAILED(impl->talk->SetMute(muted ? TRUE : FALSE, nullptr))) { // the call mic goes with it
+        OutputDebugStringW(L"[sys] SetMute failed on the call mic\n");
     }
 }
 

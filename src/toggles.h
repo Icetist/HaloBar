@@ -33,6 +33,11 @@ bool NightLightAvailable();
 bool NightLightOn();
 bool SetNightLight(bool on); // false if the blob isn't a layout we know; nothing is written then
 
+// hdr, on every active screen that can show it. the display driver answers these: off the ui thread
+bool HdrCan(); // a screen that can show hdr
+bool Hdr(); // on for every screen that can
+bool SetHdr(bool on);
+
 // launchers, all non-blocking; true once dispatched
 bool LiveCaptions(); // win+ctrl+l
 bool Project(); // win+p

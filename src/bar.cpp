@@ -13,11 +13,15 @@
 #include <cstdio>
 #include <ctime>
 #include <cwctype>
+#include <utility>
 
+#include "backup.h"
 #include "desktop.h"
 #include "faces_state.h"
 #include "feeds.h"
 #include "glyphs.h"
+#include "keyhook.h"
+#include "mem.h"
 #include "overflow.h"
 #include "popmenu.h"
 #include "rest.h"
@@ -39,7 +43,8 @@ constexpr float kLogoGrow = 1.6f; // the icon has room around the mark: drawn la
 constexpr UINT kClipSettleMs = 150; // a copy is often several clipboard calls: opening it in between makes the copying app's last one fail
 std::vector<Bar*> coverBars; // every dock, main one first: the shared hooks and reads reach each of them
 HWINEVENTHOOK coverHooks[3] = {}, moveHook = nullptr; // what moves windows: focus, drags, minimizes; and the app in front's own moves. one set for every screen
-Bar* keyBar = nullptr; // the dock the keyboard hook speaks for: the main one
+bool framing = false; // inside a dock's frame: a loop started from there must not draw another
+bool ecoNow = false; // efficiency mode is the whole process': one for every dock, on only while all of them rest
 bool sysContrast = false; // what windows has for high contrast and text size: at start, and when its settings change
 int sysText = 100;
 constexpr int kWinTextMax = 225; // the most windows' own slider goes
@@ -69,16 +74,25 @@ constexpr int kScreensGapSec = 10; // restarts for screens at most this often, w
 constexpr UINT kStatsMs = 2000; // the load and network widgets' tick while in sight
 constexpr UINT kNotifQuickMs = 2000; // the store looked at while a pill could rise
 constexpr UINT kFullMs = 10000; // behind a fullscreen app: a slow look that it's still there, in case the shell's notice goes missing
-constexpr WORD kMaskKey = 0xE8; // unassigned: sent so a win + number never leaves the start menu to open
-constexpr WPARAM kKeyNext = 100, kKeyBack = 101, kKeyTray = 102, kKeyStart = 103; // WM_APP_WINKEY past the numbers: win + t, shift + win + t, win + b, win alone
 constexpr WPARAM kTrayShowDesktop = 407; // the command explorer's taskbar runs for its show desktop corner
+constexpr UINT kShadeWaitMs = 250; // a screen read put off while something moves: it would drop a frame
+constexpr int kShadeWaitsMax = 4; // a second of that at most, then it's read anyway
 constexpr UINT kIdleMs = 2500; // still this long: efficiency mode
-constexpr UINT_PTR kTrimTimer = 92; // still for longer: memory handed back to windows
+constexpr UINT_PTR kTrimTimer = 92; // behind a fullscreen app: memory handed back to windows
+constexpr UINT_PTR kSweepTimer = 95; // a panel, card or look change is over: what it left in the caches goes. a redraw doesn't put it off
+constexpr UINT kSweepMs[] = {30000, 30000, 10000}; // that long after, by mem::Level: opened again sooner, it finds them warm
+constexpr UINT_PTR kStartTimer = 96; // what starting up took goes back, once
+constexpr UINT kStartMs = 20000; // by then everything is read and drawn
+constexpr UINT_PTR kFreeTimer = 94; // nothing of the dock in sight for long: its graphics device goes
+constexpr UINT kFullFreeMs = 30000; // behind a fullscreen app this long: a quick alt-tab never waits for a new device. short of memory, it goes with the caches
+constexpr UINT kTuckFreeMs = 60000; // tucked away this long, on a small pc only: making it again lands on the hover
+constexpr UINT kFreeSlackMs = 5000;
+constexpr int kGlassTries = 8; // where glass has worked before: new devices tried for it, 100 ms apart, before it wears its dark twin
 constexpr UINT_PTR kWarmTimer = 93; // windows' tray flyout made ready before the first click
 constexpr UINT kWarmDelayMs = 5000, kWarmStepMs = 250; // after taking the taskbar, then a look this often while explorer builds it
 constexpr int kWarmTries = 8;
 int warmTries = 0; // one warm-up for every dock: the tray is explorer's, shared
-constexpr UINT kTrimMs = 30000; // a wake after a short pause doesn't fault every page back in; a long one gives them up
+constexpr UINT64 kTexMem[] = {16ull << 20, 16ull << 20, 8ull << 20}; // d2d's own cache at most, by mem::Level
 constexpr double kBusyFps = 60; // springs and fades: smooth at 60, and a 240 hz screen doesn't quadruple the cost
 constexpr int kDevTries = 30; // ~3 seconds of retries, 100 ms apart
 constexpr UINT kDevRetryMs = 2000; // after that, a calm retry until the gpu answers again
@@ -105,6 +119,14 @@ double Seconds() {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return (double)now.QuadPart / (double)freq.QuadPart;
+}
+
+void Walk(Tasks& list) { // a rescan, timed in DebugLog: it asks windows about every new window on the ui thread
+    double from = Seconds();
+    list.Rescan();
+    char line[48];
+    sprintf_s(line, "rescan %.1f ms", (Seconds() - from) * 1000);
+    Log(line);
 }
 
 }
@@ -145,25 +167,22 @@ Bar::Bar() {
 Bar::~Bar() {
     if (hwnd) {
         for (UINT_PTR t : {kClockTimer, kRescanTimer, kHoverTimer, kCloseTimer, kIdleTimer, kDevTimer, kStatusTimer, kReserveTimer, kPreviewTimer, kPreviewHideTimer, kCoverTimer, kThemeTimer, kPeekTimer, kCoverPollTimer}) KillTimer(hwnd, t);
-        Unreserve();
     }
+    HandBack(); // main did it already on a normal way out; a dock that never came up does it here
     if (shelf) DestroyWindow(shelf), shelf = nullptr;
-    if (HMODULE u = GetModuleHandleW(L"user32.dll"); u && taskmanWas && IsWindow(taskmanWas)) // explorer answers for minimizing windows again
-        if (auto set = reinterpret_cast<BOOL(WINAPI*)(HWND)>(GetProcAddress(u, "SetTaskmanWindow"))) set(taskmanWas);
     if (clipListening && hwnd) RemoveClipboardFormatListener(hwnd);
     if (clipKeyOn && hwnd) UnregisterHotKey(hwnd, 0x4842);
     if (!lead && clip::History().dirty) clip::History().Save(); // the last copies' index, written before leaving
     access.Detach();
-    if (hwnd && !moon) HaloIcon(false);
-    if (keyHook) UnhookWindowsHookEx(keyHook), keyHook = nullptr;
-    if (keyBar == this) keyBar = nullptr;
+    winAccent.Stop();
+    inUseWatch.Stop(), downloadWatch.Stop(), wsWatch.Stop(), volWatch.Stop(), brightWatch.Stop(), WatchPower(false); // these too; a moon never started any
+    wgOpen = false, SyncLoad(); // its workers are told, never waited for
     if (dropper && hwnd) RevokeDragDrop(hwnd), dropper.Reset(); // ole holds the target until told
-    tray.reset(); // apps fall back to explorer's tray, which has every icon
     HookCover(false);
     std::erase(coverBars, this);
     if (notifWatch != INVALID_HANDLE_VALUE) FindCloseChangeNotification(notifWatch);
     if (!moon) Banners(false);
-    card.Hide();
+    card.Free(); // the bar owns its window: gone before the bar's
     icons.Stop(); // its thread posts to the window: done before the window goes
     if (tasks && lead) tasks->Unlisten(hwnd); // a moon only lets go: the main dock's list lives on
     tasks.reset(); // unhook before the window goes
@@ -174,6 +193,18 @@ Bar::~Bar() {
     if (pinsEv) pins::Unwatch(pinsEv);
     if (frameWait) CloseHandle(frameWait);
     if (hwnd) DestroyWindow(hwnd);
+}
+
+void Bar::HandBack() {
+    if (hwnd && !moon && !handed) HaloIcon(false);
+    handed = true;
+    took = false; // explorer may restart or a screen change while we're leaving: windows' taskbar isn't taken again then
+    if (!moon) keyhook::Stop(); // it posts to the window: done before the window goes
+    Unreserve(); // before the tray goes: it steps the tray back for its call
+    tray.reset(); // apps fall back to explorer's tray, which has every icon
+    if (HMODULE u = GetModuleHandleW(L"user32.dll"); u && taskmanWas && IsWindow(taskmanWas)) // explorer answers for minimizing windows again
+        if (auto set = reinterpret_cast<BOOL(WINAPI*)(HWND)>(GetProcAddress(u, "SetTaskmanWindow"))) set(taskmanWas);
+    taskmanWas = nullptr;
 }
 
 bool Bar::Create(HINSTANCE instance) {
@@ -190,6 +221,7 @@ bool Bar::Create(HINSTANCE instance) {
     DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off)); // no dwm fade, we animate ourselves
     access.Attach(hwnd, L"HaloBar");
     access.Enable(cfg.a11yReader != 0);
+    popmenu::next = NextMessage; // the song's bars and a closing panel keep moving under an open menu
     frameWait = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!frameWait) return false;
     wc.lpfnWndProc = DefWindowProcW; // the dock's strip holder: never shown, never painted, it only owns an appbar
@@ -202,7 +234,7 @@ bool Bar::Create(HINSTANCE instance) {
     else tasks = std::make_shared<Tasks>(hwnd, WM_APP_TASKS);
     if (!tasks) return false;
     Place();
-    if (!lead) tasks->Rescan();
+    if (!lead) Walk(*tasks);
     coverBars.push_back(this);
     HookCover(true); // always: auto-hide and the glass's tint both follow the windows
     notifStamp = sys::NotifStamp();
@@ -215,15 +247,16 @@ bool Bar::Create(HINSTANCE instance) {
     screensAt = GetSystemMetrics(SM_CMONITORS);
     if (!lead) SetTimer(hwnd, kAppsTimer, 8000, nullptr); // a moon borrows the main dock's list as its launcher opens
     if (!lead) notifPolling = true, SetCoalescableTimer(hwnd, kNotifPollTimer, kNotifQuickMs, nullptr, 500); // windows writes its store lazily and the folder watch can lag: two attribute reads every 2 s catch a new toast fast
-    cals.Sync(hwnd, WM_APP_CAL, 0); // and again whenever the calendar opens: nothing fetches while it's closed
+    if (!lead) LoadMeetSaid(), SyncCals(0); // and again whenever the calendar opens, and now and then while meetings are reminded of; a moon shows the main dock's
     if (!moon) SetTimer(hwnd, kUpdateTimer, kUpdateFirstMs, nullptr); // one updater: the main dock's
+    if (!moon) SetCoalescableTimer(hwnd, kStartTimer, kStartMs, nullptr, kFreeSlackMs);
     if (!lead) media.Start(hwnd, WM_APP_MEDIA); // one session watcher: a moon shows the main dock's song
     if (!lead) prefsEv = prefs::WatchIsland(), pinsEv = pins::Watch(); // watched once: the main dock passes changes on
     artBg = prefs::ReadShared(prefs::kMediaArtBg, 0) != 0;
     vizAlpha = prefs::VizAlpha(), vizGain = prefs::VizGain();
+    if (!lead) OnWinAccent(); // it may have changed while halobar was off
     SyncLook();
     SyncUser(); // the toolbar's user module
-    SyncDesktops();
     shellNow = shellTo; // start on the final colors, no fade at boot
     mediaNow = mediaTo;
     shellT = mediaT = 1;
@@ -241,6 +274,7 @@ bool Bar::Create(HINSTANCE instance) {
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SyncDrop(); // files dragged onto the dock's apps
     BelowIsland(); // astraeus came up first: its strip stays over the top bar
+    if (!lead) TakeFromRestart();
     Redraw();
     return true;
 }
@@ -289,6 +323,7 @@ std::vector<HMONITOR> Bar::Screens() {
 
 void Bar::Place() {
     MONITORINFO probe = {sizeof(probe)};
+    HMONITOR wasMon = mon;
     mon = moonScreen && GetMonitorInfoW(moonScreen, &probe) ? moonScreen : MainScreen();
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
@@ -298,6 +333,7 @@ void Bar::Place() {
     float wasScale = scale;
     scale = dpi * Zoom(); // the size setting is just a bigger dip: everything, hit tests included, follows
     if (wasScale != scale) anchorX *= wasScale / scale, cardX *= wasScale / scale; // an open panel stays over the same spot on screen
+    if (wasScale != scale || wasMon != mon) card.Free(); // made for the old size
     DWM_TIMING_INFO ti = {sizeof(ti)};
     if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.rateRefresh.uiDenominator > 0) {
         constexpr double kAmbientFps = 15; // the song's little bars and other slow motion: lively at that size, half the cost of 30
@@ -311,9 +347,12 @@ void Bar::Place() {
     winH = winPxH / scale;
     SetWindowPos(hwnd, HWND_TOPMOST, monitor.left, monitor.bottom - winPxH, winPxW, winPxH, SWP_NOACTIVATE);
     BelowIsland();
-    pill = {};
-    drawnTop = drawnBottom = {};
+    pill = cardClicks = {};
+    cardMoving = false;
+    drawnTop = drawnBottom = drawnCard = {};
     rowW = 0; // re-fit at the new size
+    parked = false; // its next frame lays it out there, even tucked
+    haloLogo.Reset(); // read at the dock's size
     regionNow = {RECT{-1, -1, -1, -1}}; // never what SyncRegion wants: its first call always sets the region, even an empty one, so the screen-sized window never takes clicks before the first frame
     SyncRegion(); // right away: the window must never swallow clicks, even before the first frame
     if (AutoHide()) Unreserve(); // its strip is gone; a kept one moves in place below, so the work area goes straight to its new edge or size
@@ -326,6 +365,7 @@ void Bar::Place() {
 }
 
 void Bar::Reserve() {
+    if (handed) return; // on the way out: a strip claimed now would outlive its dock
     if (tray) tray->StepBack(); // appbar requests find explorer's own tray for these few calls: through ours their answers are lost
     APPBARDATA abd = {sizeof(abd)};
     abd.hWnd = hwnd;
@@ -392,51 +432,17 @@ void Bar::BelowIsland() { // astraeus hangs over the top bar's middle, its hover
 }
 
 void Bar::SyncKeyHook() {
-    bool want = !moon && took && (cfg.winKeys || cfg.launcher); // the launcher answers the win key on its own
-    if (want == (keyHook != nullptr)) return;
-    if (want) keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, OnKey, GetModuleHandleW(nullptr), 0), keyBar = this;
-    else UnhookWindowsHookEx(keyHook), keyHook = nullptr, keyBar = nullptr;
-}
-
-LRESULT CALLBACK Bar::OnKey(int code, WPARAM wp, LPARAM lp) { // win + 1..9: taken before explorer's own hotkey, the app's spot in our dock instead
-    static bool win = false, tap = false; // tap: win went down and nothing else has yet
-    if (code == HC_ACTION && keyBar) {
-        const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
-        bool real = !(k->flags & LLKHF_INJECTED);
-        bool plain = real && GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_MENU) >= 0;
-        bool shift = GetAsyncKeyState(VK_SHIFT) < 0;
-        WPARAM what = k->vkCode >= '1' && k->vkCode <= '9' && !shift ? k->vkCode - '1' : k->vkCode == 'T' ? (shift ? kKeyBack : kKeyNext) : k->vkCode == 'B' && !shift ? kKeyTray : (WPARAM)-1;
-        bool isWin = k->vkCode == VK_LWIN || k->vkCode == VK_RWIN;
-        if (!keyBar->cfg.winKeys) what = (WPARAM)-1; // the launcher alone keeps the hook: the numbers and win + t stay windows'
-        if (isWin) {
-            if (down && real && !win) tap = true; // a held key's repeats aren't a new press
-            if (!down && tap && keyBar->cfg.launcher && !keyBar->full) { // tapped alone: ours instead of windows' start
-                PostMessageW(keyBar->hwnd, WM_APP_WINKEY, kKeyStart, 0);
-                INPUT mask[2] = {}; // an unassigned key before win comes up: windows no longer sees a tap
-                mask[0].type = mask[1].type = INPUT_KEYBOARD;
-                mask[0].ki.wVk = mask[1].ki.wVk = kMaskKey;
-                mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(2, mask, sizeof(INPUT)); // our own input last: windows lets the launcher take the keyboard
-            }
-            if (!down) tap = false;
-            win = down;
-        } else if (down && real) {
-            tap = false; // a combination: win + e, win + shift + s and the rest stay windows' or ours
-        }
-        if (!isWin && win && plain && what != (WPARAM)-1) { // win + t and win + b too: windows' would put the keyboard on its hidden taskbar
-            if (down) {
-                PostMessageW(keyBar->hwnd, WM_APP_WINKEY, what, 0); // acted on outside the hook: hooks must answer fast
-                INPUT mask[2] = {}; // an unassigned key while win is still down: its release then opens no start menu
-                mask[0].type = mask[1].type = INPUT_KEYBOARD;
-                mask[0].ki.wVk = mask[1].ki.wVk = kMaskKey;
-                mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(2, mask, sizeof(INPUT)); // our own input last: windows lets us take the keyboard for win + t
-            }
-            return 1; // swallowed: explorer's hidden taskbar never hears it
-        }
+    if (moon) { // switched from another screen's settings: the hook speaks for the main dock
+        lead->cfg.winKeys = cfg.winKeys, lead->cfg.launcher = cfg.launcher;
+        lead->SyncKeyHook();
+        return;
     }
-    return CallNextHookEx(nullptr, code, wp, lp);
+    keyhook::Set(cfg.winKeys != 0, cfg.launcher != 0);
+    keyhook::SetFull(full);
+    static_assert((int)std::size(kVolKeys) <= keyhook::kExtras);
+    for (int i = 0; i < (int)std::size(kVolKeys); ++i) keyhook::SetExtra(i, hudKeys ? kVolKeys[i] : 0);
+    if (took && (cfg.winKeys || cfg.launcher || hudKeys)) keyhook::Start(hwnd, WM_APP_WINKEY); // the launcher answers the win key on its own
+    else keyhook::Stop();
 }
 
 void Bar::HaloIcon(bool show) {
@@ -493,21 +499,30 @@ void Bar::KeepOnTop() {
 void Bar::SetFull(bool on) {
     if (on == full) return;
     full = on;
+    if (!moon) keyhook::SetFull(on); // win alone is windows' there
     ShowWindow(hwnd, on ? SW_HIDE : SW_SHOWNOACTIVATE); // games and videos get the whole screen
+    if (on) DropMouse();
     bool away = AllAway();
     SetThreadPriority(GetCurrentThread(), away ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL); // one thread for every screen: a game's threads come first only once no dock is in use
     if (tasks) tasks->Pause(away); // the list is shared: a dock on a screen without the game still needs every window event
     if (on && moveHook) UnhookWinEvent(moveHook), moveHook = nullptr; // the game's own cursor and moves: nothing to follow
-    if (on) needsFrame = false, CancelWaitableTimer(frameWait), KillTimer(hwnd, kIdleTimer), SetTimer(hwnd, kTrimTimer, kIdleMs, nullptr); // nothing drawn while away: memory back soon
+    if (on) needsFrame = armed = false, CancelWaitableTimer(frameWait), KillTimer(hwnd, kIdleTimer), SetTimer(hwnd, kTrimTimer, kIdleMs, nullptr); // nothing drawn while away: memory back soon
+    tuckBooked = false;
+    if (on) SetCoalescableTimer(hwnd, kFreeTimer, kFullFreeMs, nullptr, kFreeSlackMs); // and the graphics device after a while
+    else KillTimer(hwnd, kFreeTimer), KillTimer(hwnd, kTrimTimer);
     if (on) SetCoalescableTimer(hwnd, kFullTimer, kFullMs, nullptr, 1000); // the shell's "it's over" can go missing: never stay hidden on its word alone; a window event looks sooner
     else KillTimer(hwnd, kFullTimer);
     if (!on) {
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         BelowIsland();
+        PillSeen();
         PollStatus(); // the status skipped its ticks while away
         OnCoverEvent(nullptr, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow(), OBJID_WINDOW, CHILDID_SELF, 0, 0); // follows the app in front again
         Redraw();
     }
+    SyncLive(); // nobody looks at any dock: nothing is watched; the first one back starts it again
+    SyncLoad(); // nor at an open panel
+    if (on) lyrView.reset(); // no frame will come to let it go
 }
 
 bool Bar::AllAway() {
@@ -548,8 +563,18 @@ void Bar::SyncRegion() { // the window takes clicks only on the toolbar, the doc
     bool tucked = sink > 0.5f && !peek;
     if (tucked) want.push_back(cfg.edge == 1 ? RECT{0, 0, 2, winPxH} : cfg.edge == 2 ? RECT{winPxW - 2, 0, winPxW, winPxH} : RECT{0, winPxH - 2, winPxW, winPxH}); // dock tucked away: only its screen edge, to call it back
     else if (wegR.right > wegR.left) want.push_back(px(AutoHide() ? Union(wegR, wegHit) : wegR)); // auto-hide: down to the screen's edge too, so a mouse resting there keeps it up
-    if (D2D1_RECT_F c = CardOnScreen(); c.right > c.left) want.push_back(px(c));
+    D2D1_RECT_F c = CardOnScreen();
+    if (cardMoving) { // a new region has windows work out the whole screen's windows again: one as a panel opens, at its full size, and one when it's gone
+        if (D2D1_RECT_F rest = CardRest(); rest.right > rest.left) c = Union(rest, cardClicks); // from one panel to another: both, until the new one settles
+        else if (c.right > c.left) c = cardClicks;
+    }
+    cardClicks = c;
+    if (c.right > c.left) {
+        RECT r = px(c);
+        want.push_back({(std::max)(r.left, 0L), (std::max)(r.top, 0L), (std::min)(r.right, (LONG)winPxW), (std::min)(r.bottom, (LONG)winPxH)});
+    }
     if (!tucked && tipNow.right > tipNow.left) want.push_back(px(tipNow)); // a hovered item's name pill, shown only while the mouse is on the dock
+    if (!took) want.clear(); // nothing of ours on screen yet, or windows has its taskbar back: no clicks taken over it
     bool same = want.size() == regionNow.size();
     for (size_t i = 0; same && i < want.size(); ++i) same = EqualRect(&want[i], &regionNow[i]) != 0;
     if (same) return; // resting: set once, not every frame
@@ -589,7 +614,8 @@ void Bar::StartMenu() { // the windows start menu, until the bar has its own lau
 }
 
 void Bar::ShowPreview() {
-    const TaskApp* a = FindApp(hoverApp);
+    const std::wstring key = hoverApp.empty() && card.Shown() ? card.Key() : hoverApp; // the mouse is on the card, or on its way there: still that app's. a copy, hiding clears the card's
+    const TaskApp* a = FindApp(key);
     if (!a || a->wins.empty()) {
         card.Hide();
         return;
@@ -730,9 +756,9 @@ void Bar::SyncCtx() {
 void Bar::SyncThemeSet() {
     int want = !cfg.appsTheme ? 0 : setOpen && setTab >= 0 ? setTab : appHere ? 1 : 0;
     if (want == setNow) return;
-    if (hexFor >= 0) EndHex(true); // what's being typed belongs to the one going out
-    prefs::Settings::ThemeSet live{cfg.look, cfg.accent, cfg.accentHex, cfg.customBg, cfg.blur, cfg.opacity, cfg.glassTint}, in = cfg.otherSet;
-    cfg.look = in.look, cfg.accent = in.accent, cfg.accentHex = in.accentHex, cfg.customBg = in.customBg, cfg.blur = in.blur, cfg.opacity = in.opacity, cfg.glassTint = in.glassTint;
+    if (hexFor >= 0 && hexFor != kTypeFind) EndHex(true); // what's being typed belongs to the one going out
+    prefs::Settings::ThemeSet live{cfg.look, cfg.accent, cfg.accentHex, cfg.customBg, cfg.blur, cfg.opacity, cfg.glassTint, cfg.accentWin}, in = cfg.otherSet;
+    cfg.look = in.look, cfg.accent = in.accent, cfg.accentHex = in.accentHex, cfg.customBg = in.customBg, cfg.blur = in.blur, cfg.opacity = in.opacity, cfg.glassTint = in.glassTint, cfg.accentWin = in.accentWin;
     cfg.otherSet = live;
     setNow = want;
     if (setOpen) prefs::SaveForApps(setNow == 1);
@@ -812,7 +838,7 @@ void Bar::SetQuiet(bool on) {
     prefs::SaveShared(L"Quiet", on ? 1 : 0); // astraeus hears it and goes quiet too
     if (!moon) Banners(cfg.pills || on); // windows' own banners show: quiet them as well
     dnd = on;
-    if (on) pillUp = false;
+    if (on) HushPills(false);
 }
 
 void Bar::ShowDesktop() { // toggles, as windows' corner button does
@@ -920,8 +946,8 @@ void Bar::ShowMenu() { // windows' power user menu, as right clicking its start 
 }
 
 void Bar::OnUpdate(WPARAM result) {
-    static const char* const kNames[] = {"update: installed", "update: up to date", "update: check failed", "update: downloading"};
-    Log(result < 4 ? kNames[result] : "update: ?");
+    static const char* const kNames[] = {"update: installed", "update: up to date", "update: check failed", "update: downloading", "update: offline", "update: not verified"};
+    Log(result < ARRAYSIZE(kNames) ? kNames[result] : "update: ?");
     rest::Note(result, updater.Applied()); // the tray dashboard's update row, if it's open
     switch (result) {
     case sys::Updater::kInstalled:
@@ -931,15 +957,49 @@ void Bar::OnUpdate(WPARAM result) {
         break;
     case sys::Updater::kDownloading: updateNote = L"downloading " + updater.Applied(); break;
     case sys::Updater::kCurrent: updateNote = L"up to date"; break;
-    default: updateNote = L"couldn't check"; break;
+    case sys::Updater::kOffline: updateNote = L"you're offline"; break;
+    case sys::Updater::kUnverified: updateNote = L"download not verified"; break;
+    default: updateNote = L"couldn't reach GitHub"; break;
     }
 }
 
+bool Bar::SureReset() {
+    const std::vector<popmenu::Item> items = {{.id = 1, .glyph = glyph::Refresh, .label = L"Reset all settings", .danger = true},
+                                              {.id = 2, .glyph = glyph::Close, .label = L"Cancel"}};
+    POINT p;
+    GetCursorPos(&p);
+    popmenu::Head head{.title = L"Reset HaloBar?", .sub = L"Widget keys go too. Notes, clips and pins stay", .glyph = glyph::Refresh};
+    UINT pick = popmenu::Pick(hwnd, items, {.at = p, .h = popmenu::Place::Left, .v = popmenu::Place::Auto}, shellNow, scale, &head);
+    HWND back = tasks ? tasks->Fore() : nullptr;
+    if (back && back != hwnd && IsWindow(back)) SetForegroundWindow(back);
+    return pick == 1;
+}
+
+void Bar::RunBackup(WPARAM what) {
+    if (backupUp) return; // one dialog at a time
+    backupUp = true;
+    backup::Result r = backup::Result::Cancelled;
+    if (what == kBackupExport) r = backup::Export(hwnd);
+    else if (what == kBackupImport) r = backup::Import(hwnd);
+    else if (SureReset()) r = backup::Reset();
+    if (r == backup::Result::Done && what != kBackupExport) {
+        PostQuitMessage(2); // a clean start on the new settings; windows' taskbar stays away meanwhile
+        return;
+    }
+    if (r == backup::Result::Done) backupNote = L"Exported. Import it here or on another PC";
+    else if (r == backup::Result::NotOurs) MessageBoxW(hwnd, L"That file isn't a HaloBar backup, or part of it is missing. Nothing was changed.", L"HaloBar", MB_OK | MB_ICONWARNING);
+    else if (r == backup::Result::Failed)
+        MessageBoxW(hwnd, what == kBackupExport ? L"The file couldn't be saved there. Try another folder." : L"Your settings couldn't be written. Nothing was changed.", L"HaloBar", MB_OK | MB_ICONWARNING);
+    backupUp = false;
+    if (AnyOpen() && !closeArmed) SetTimer(hwnd, kCloseTimer, kSetCloseMs, nullptr), closeArmed = true; // the mouse left settings for the dialog: they go now, unless it's back on them
+    Redraw();
+}
+
 void Bar::SetPanel(Panel p) {
-    bool quickWas = qsOpen, trayWas = trayOpen, calWas = calOpen;
+    bool quickWas = qsOpen, trayWas = trayOpen, calWas = calOpen, mediaWas = mediaOpen;
     if (p != Panel::Quick) EndPass();
     if (p != Panel::None) card.Hide();
-    if (p != Panel::None && !AnyOpen()) SampleBehind(); // what the island is about to grow over
+    if (p != Panel::None && !AnyOpen()) SampleBehind(); // the tint to open with, until what it grows over is read
     mediaOpen = p == Panel::Media;
     trayOpen = p == Panel::Tray;
     setOpen = p == Panel::Settings;
@@ -951,7 +1011,10 @@ void Bar::SetPanel(Panel p) {
     launchOpen = p == Panel::Launch;
     wgOpen = p == Panel::Widget;
     wgShown = wgOpen ? wgKind : -1;
-    if (!wgOpen || wgKind != kWgGallery) editing = false, dragSlot = -1; // edit mode lasts as long as its gallery
+    SyncLoad();
+    if (mediaOpen != mediaWas) SyncLyrics(); // looked up only while the player or the dock shows them
+    if (mediaOpen && !mediaWas && mediaSpring.value < 0.5f) lyrWide = lyrShow ? 1.0f : 0; // known already: it opens at its full width
+    if (!wgOpen || wgKind != kWgGallery) editing = false, dragSlot = -1, StopTyping(); // edit mode lasts as long as its gallery
     SyncCtx(); // the editor shows the context it picked; closed, the dock goes back to where it is
     if (shownWas == kWgNotes && wgShown != kWgNotes && noteLoaded) SaveNote(); // the note is written as it closes
     if (noteWas && !Typing()) draft.clear();
@@ -959,10 +1022,10 @@ void Bar::SetPanel(Panel p) {
     if (IsFace(shownWas) && wgShown != shownWas) faces::ClosePanel(); // what was typed there is kept
     if (p == Panel::None && updateReady) PostQuitMessage(2); // an update waited for the panel to close
     if (trayOpen && !trayWas) SyncGhosts(); // the icons explorer kept, read fresh as the tray opens
-    if (calOpen && !calWas) cals.Sync(hwnd, WM_APP_CAL, sys::cal::Calendars::kOnOpen), calPick = 0; // opening it shows changes made a minute ago; today picked
-    if (p == Panel::Media || p == Panel::Settings) trimDue = true; // art and layers get cleared from d2d's cache once it's gone again
+    if (calOpen && !calWas) SyncCals(sys::cal::Calendars::kOnOpen), calPick = 0; // opening it shows changes made a minute ago; today picked
     ringDrag = false;
     if (hexFor >= 0 && !setOpen) EndHex(true); // the panel went: what was typed stays if it's a color
+    if (!setOpen) backupNote.clear(), ClearFind(), findTo = findLit = setsearch::Spot::None;
     if (!setOpen) setTab = -1; // back to whichever applies
     SyncThemeSet();
     prefs::SaveForApps(setOpen && setNow == 1);
@@ -986,11 +1049,13 @@ void Bar::SetPanel(Panel p) {
         notifUnread = false;
         notifScroll = 0;
         SeeNotifs(L"");
+        HushPills(true); // they're all in its list
         dnd = Quiet();
         LoadNotifs();
     }
     KillTimer(hwnd, kCloseTimer);
     closeArmed = false;
+    PillSeen();
     Redraw();
 }
 
@@ -1016,6 +1081,29 @@ void Bar::SetPref(int& field, const wchar_t* name, int value) {
     if (&field == &cfg.song && !cfg.song && mediaOpen) SetMediaOpen(false);
     SampleShade(); // a look change: glass measures what it sits over, others drop the tint
     Redraw();
+    ShareSettings();
+}
+
+void Bar::ShareSettings() {
+    using Set = prefs::Settings::ThemeSet;
+    const Set live{cfg.look, cfg.accent, cfg.accentHex, cfg.customBg, cfg.blur, cfg.opacity, cfg.glassTint, cfg.accentWin};
+    for (Bar* b : Docks()) {
+        if (b == this) continue;
+        prefs::Settings& to = b->cfg;
+        bool place = to.room != cfg.room, looks = to.adaptive != cfg.adaptive || to.appsTheme != cfg.appsTheme;
+        to.room = cfg.room, to.adaptive = cfg.adaptive, to.appsTheme = cfg.appsTheme;
+        to.winKeys = cfg.winKeys, to.trayApps = cfg.trayApps, to.hoverPlay = cfg.hoverPlay;
+        bool same = b->setNow == setNow; // it wears the same one of the two themes now
+        const Set on = same ? live : cfg.otherSet;
+        to.look = on.look, to.accent = on.accent, to.accentHex = on.accentHex, to.customBg = on.customBg, to.blur = on.blur, to.opacity = on.opacity, to.glassTint = on.glassTint, to.accentWin = on.accentWin;
+        to.otherSet = same ? cfg.otherSet : live;
+        b->SyncThemeSet();
+        b->SyncLook();
+        if (looks) b->CheckCovered(false);
+        PostMessageW(b->hwnd, WM_APP_RESTYLE, place ? 1 : 0, 0); // into or out of glass, a strip kept or freed: never from here
+        b->SampleShade();
+        b->Redraw();
+    }
 }
 
 void Bar::SetEdge(int e) { // live in every dock, never a restart: a restart hands windows' taskbar back for a moment, and it shows
@@ -1043,15 +1131,22 @@ bool Bar::EnsureDev() {
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<ID2D1Device> device;
     if (FAILED(d3d.As(&dxgi)) || FAILED(gfx::D2D()->CreateDevice(dxgi.Get(), &device)) ||
-        (device->SetMaximumTextureMemory(16ull << 20), false) || // d2d's own cache stays small however long a session runs
+        (device->SetMaximumTextureMemory(kTexMem[mem::Now()]), false) || // d2d's own cache stays small however long a session runs
         FAILED(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &ctx))) {
         FreeDev();
         return false;
     }
-    if (Frosted() && !OpenGlass()) { // no backdrop blur here: dark glass from now on, on the plain path
-        glassFailed = true;
+    if (Frosted() && !OpenGlass()) {
+        if (glassWorked && glassTries++ < kGlassTries) { // an old composition target may still be going away: again through Retry
+            Log("glass: not yet");
+            FreeDev();
+            return false;
+        }
+        Log("glass: no blur here");
+        glassFailed = true; // no backdrop blur here: dark glass from now on, on the plain path
         SyncLook();
     }
+    if (glass) glassWorked = true, glassTries = 0;
     if (!glass && (FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&dcomp))) || FAILED(dcomp->CreateTargetForHwnd(hwnd, TRUE, &target)) ||
         FAILED(dcomp->CreateVisual(&visual)) ||
         FAILED(dcomp->CreateVirtualSurface((UINT)surfPxW, (UINT)surfPxH, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surface)) ||
@@ -1061,7 +1156,7 @@ bool Bar::EnsureDev() {
     }
     ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // cleartype breaks on a transparent surface
     canvas = std::make_unique<Canvas>(ctx.Get());
-    drawnTop = drawnBottom = {}; // a new surface holds nothing yet
+    drawnTop = drawnBottom = drawnCard = {}; // a new surface holds nothing yet
     fullNext = true;
     return true;
 }
@@ -1069,6 +1164,7 @@ bool Bar::EnsureDev() {
 void Bar::FreeDev() {
     revealSnap.Reset(); // made on this device: a pour under way just ends, the new look already whole
     revealOld.Reset(), revealNew.Reset();
+    revealT = 1; // or the passes would go on making room for it
     FreeGlass();
     canvas.reset();
     icons.Drop();
@@ -1080,12 +1176,16 @@ void Bar::FreeDev() {
     setui::FreeWheel();
     starfall::Forget(); // the sky's gradients belong to the old device
     chrome::Forget(); // and the metal's
-    clip::History().DropPixels(); // the clipboard panel's previews and coloured text belong to the old device
+    faces::state::ForgetPhoto();
+    clip::Store& clips = clip::History(); // the clipboard panel's previews and coloured text belong to the old device
+    if (std::none_of(Docks().begin(), Docks().end(), [this](const Bar* b) { return b != this && b->wgOpen && b->wgKind == kWgClip; })) clips.DropPixels(); // open on another screen, they're on its device: one panel at a time, see OpenWidget
     clipLays.clear(), clipInks.clear(), clipPeekLay.Reset(), clipPeekBmp.Reset(), clipPeekId = clipPeekImg = 0;
-    customBmps.clear();
+    for (auto& [key, pic] : customPics) pic.bmp.Reset();
+    avatarBmp.Reset(); // both made again from their pixels
     haloLogo.Reset();
     for (FileRow& f : files) f.icon.Reset();
     photoBmp.Reset();
+    lyrView.reset(); // its baked lines, made again from lyrDoc
     cover.Reset();
     coverBlur.Reset();
     coverBg.Reset();
@@ -1105,14 +1205,42 @@ void Bar::Retry() {
         SetTimer(hwnd, kDevTimer, 100, nullptr); // often an old composition target still being let go
         return;
     }
-    if (took && !moon) taskbar::Give(), took = false; // can't draw right now (a driver update, a sleepy gpu): the user keeps a working taskbar meanwhile
+    if (!moon) { // can't draw right now (a driver update, a sleepy gpu): the user keeps a working taskbar meanwhile. taken or not: after a restart windows' is still hidden from the dock before this one
+        KillTimer(hwnd, kWarmTimer), warmTries = 0; // the warm-up ends by hiding it; the next good frame starts another
+        tray.reset(); // apps fall back to explorer's tray; the next good frame claims their icons again
+        taskbar::Give(); // nothing to do once it's back
+    }
+    if (std::exchange(took, false) && !moon) SyncKeyHook(); // the keys go back with it
+    SyncRegion(); // and the clicks: the dock is unseen, but would still sit over it
     SetTimer(hwnd, kDevTimer, kDevRetryMs, nullptr); // and the dock comes back, taking it again, once a frame lands
 }
 
-void Bar::Arm(double sec) {
+double Bar::OnRefresh(double from) const {
+    constexpr double kPast = 0.001; // just after the refresh: the whole of it is left to draw in
+    double period = 1 / hz, base = lastFrame;
+    static const double freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)f.QuadPart; }();
+    DWM_TIMING_INFO ti = {sizeof(ti)};
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.qpcRefreshPeriod > 0 && ti.qpcVBlank > 0) period = (double)ti.qpcRefreshPeriod / freq, base = (double)ti.qpcVBlank / freq + kPast;
+    return base + std::ceil((from - base) / period) * period;
+}
+
+void Bar::ArmAt(double at) {
+    dueAt = at;
+    armed = true;
     LARGE_INTEGER due;
-    due.QuadPart = -(LONGLONG)(sec * 1e7); // relative, 100 ns units; zero is already due
+    due.QuadPart = -(LONGLONG)((std::max)(0.0, at - Seconds()) * 1e7); // relative, 100 ns units; zero is already due
     SetWaitableTimer(frameWait, &due, 0, nullptr, nullptr, FALSE);
+}
+
+void Bar::Arm(UINT refreshes) { // counted from the frame's start: timed from its end, each one lasted a refresh and its own drawing, and slid against the screen
+    double want = lastFrame + (refreshes - 0.5) / hz; // half a refresh early: a late wake-up doesn't push it on to the next one
+    ArmAt(OnRefresh((std::max)(want, Seconds())));
+}
+
+void Bar::Wake() {
+    double now = Seconds();
+    double at = now - lastFrame >= 1 / hz ? now : OnRefresh((std::max)(lastFrame + 0.5 / hz, now)); // at rest: at once. a fast mouse asks many times a refresh, the screen shows one
+    if (!armed || dueAt > at) ArmAt(at); // one booked sooner stands
 }
 
 bool Bar::Caret() {
@@ -1124,42 +1252,142 @@ bool Bar::Caret() {
     return on;
 }
 
+void Bar::Feed(const MouseStep& s) {
+    if (full) { // no frame will see it
+        input.mouse = s.at;
+        return;
+    }
+    if (!framing && mouseNext.empty() && !EdgeWaits()) return TakeStep(s);
+    if (s.kind == MouseStep::kMove && !mouseNext.empty() && mouseNext.back().kind == MouseStep::kMove) mouseNext.back() = s; // only where it ended up counts
+    else mouseNext.push_back(s);
+}
+
+void Bar::TakeStep(const MouseStep& s) {
+    input.mouse = s.at;
+    switch (s.kind) {
+    case MouseStep::kMove: break;
+    case MouseStep::kPress: input.pressPos = s.at, input.pressed = input.down = true; break;
+    case MouseStep::kRelease: input.released = true, input.down = false; break;
+    case MouseStep::kRight: input.rclick = true; break;
+    case MouseStep::kMiddle: midClick = true; break;
+    }
+}
+
+bool Bar::NextSteps() {
+    if (mouseNext.empty()) return false;
+    size_t n = 0;
+    while (n < mouseNext.size() && !EdgeWaits()) TakeStep(mouseNext[n++]);
+    mouseNext.erase(mouseNext.begin(), mouseNext.begin() + (ptrdiff_t)n);
+    return true;
+}
+
+void Bar::DropMouse() {
+    mouseNext.clear();
+    pressHeld = input.down = input.pressed = input.rclick = midClick = false;
+    input.wheel = 0;
+    input.released = input.lost = ui.Captured(); // a drag under way still ends, and is saved
+}
+
 void Bar::Redraw() {
     fullNext = allNext = true;
     if (full) return; // behind a fullscreen app nothing shows: the frame that brings the dock back draws it all
-    if (eco) sys::SetEco(eco = false);
+    if (ecoNow) sys::SetEco(ecoNow = false);
     KillTimer(hwnd, kIdleTimer);
-    KillTimer(hwnd, kTrimTimer);
     needsFrame = true;
-    Arm(0);
+    Wake();
 }
 
 void Bar::Idle() {
     if ((needsFrame && !barsOnly) || AnyOpen() || Grown() > 0.5f) return;
     spectrum.reset(); // the player is gone, so is the capture
-    launchLabels.clear(); // laid out again while the launcher closed: nothing shows them now
-    if (trimDue && ctx) { // the player left blurred art and its layers in d2d's cache
-        trimDue = false;
-        ComPtr<ID2D1Device> dev;
-        ctx->GetDevice(&dev);
-        if (dev) dev->ClearResources(0);
-        gfx::Settle(d3d.Get());
-    }
-    if (!eco && !barsOnly) sys::SetEco(eco = true); // the bars keep their beat at full priority
-    if (!barsOnly) SetCoalescableTimer(hwnd, kTrimTimer, kTrimMs, nullptr, 5000); // still for a good while: then memory goes back
+    if (HasWg(kWgFiles) && !IsEqualGUID(filesOf, FOLDERID_Downloads)) LoadFiles(FOLDERID_Downloads); // the folder widget's panel had the list: back to downloads, now that it has folded
+    bool rest = std::all_of(Docks().begin(), Docks().end(), [](const Bar* b) { return b->AtRest(); }); // another screen's dock may be mid-move
+    if (!ecoNow && rest) sys::SetEco(ecoNow = true); // the bars keep their beat at full priority
 }
 
-void Bar::Trim() { // long idle, or a game in front: caches and pages back to windows
-    if (AnyOpen()) return;
-    if (!launchOpen) appBmps.clear(), appIcons.clear(), appIcons.shrink_to_fit(), appIconsDone = false; // the launcher reads them again as it opens
+void Bar::DropSpares() {
+    if (!launchOpen) appBmps.clear(), appIcons.clear(), appIcons.shrink_to_fit(), appIconsDone = false, launchLabels.clear(); // the launcher reads them again as it opens
     mixIcons.clear();
+}
+
+void Bar::FreeAway() { // the driver's share is most of what the dock holds, and clearing caches gives next to none of it back
+    if (framing) { // a loop inside some dock's frame: not under its feet
+        SetTimer(hwnd, kFreeTimer, kIdleMs, nullptr);
+        return;
+    }
+    KillTimer(hwnd, kFreeTimer);
+    KillTimer(hwnd, kSweepTimer); // the caches go with the device
+    DropSpares();
+    card.Free();
+    if (ctx) {
+        parked = !full; // after a game it's made again at once, wherever the dock is: never on the hover
+        FreeDev();
+        Log("device let go");
+        if (glassWorked && glassFailed) glassFailed = false, glassTries = kGlassTries, SyncLook(); // it was lost to a gpu hiccup: the new device gets one more go at it
+    }
+    gfx::GiveHeap();
+}
+
+bool Bar::TuckedAway() const {
+    return took && mem::Now() >= mem::Small && WantsTucked() && Hidden() && !full && !pillUp && !editing && !FullPass() && revealStage == 0 && !access.Listening(); // a screen reader hears what a frame drew
+}
+
+void Bar::BookTuck() {
+    bool away = ctx && TuckedAway();
+    if (away == tuckBooked) return; // booked once: what changes under a tucked dock doesn't put it off
+    tuckBooked = away;
+    if (away) SetCoalescableTimer(hwnd, kFreeTimer, kTuckFreeMs, nullptr, kFreeSlackMs);
+    else KillTimer(hwnd, kFreeTimer);
+}
+
+void Bar::NoteOpen() {
+    bool open = HeldOpen();
+    if (open == wasOpen) return;
+    wasOpen = open;
+    if (open) KillTimer(hwnd, kSweepTimer); // in use again: counted from when it's over
+    else SweepSoon();
+}
+
+void Bar::SweepSoon() { SetCoalescableTimer(hwnd, kSweepTimer, kSweepMs[mem::Now()], nullptr, kFreeSlackMs); }
+
+void Bar::Sweep() {
+    if (framing || HeldOpen() || Easing()) return SweepSoon();
+    DropCaches();
+    Log("caches let go");
+}
+
+void Bar::DropCaches() {
+    if (framing) return SweepSoon(); // a loop inside some dock's frame: it still draws with them
+    KillTimer(hwnd, kSweepTimer);
+    DropSpares();
+    lyrView.reset(); // its sweep's gradient too: baked again as the player opens
+    if (canvas) canvas->Forget(); // before d2d's cache: a gradient kept over a cleared one comes back flat
+    starfall::Forget();
+    chrome::Forget();
     if (ctx) {
         ComPtr<ID2D1Device> dev;
         ctx->GetDevice(&dev);
-        if (dev) dev->ClearResources(0);
+        if (dev) dev->ClearResources(0), dev->SetMaximumTextureMemory(kTexMem[mem::Now()]); // the level may have moved since the device was made
         gfx::Settle(d3d.Get()); // the driver's own scratch too
     }
-    gfx::GiveBack();
+    gfx::GiveHeap();
+}
+
+void Bar::Trim() {
+    if (full && mem::Now() > mem::Roomy) return FreeAway(); // no memory to spare: all of it now, whatever panel was up
+    if (AnyOpen()) return;
+    if (full || !card.Shown()) card.Free(); // a card the mouse rests on stays, unless a game has the screen
+    DropCaches();
+}
+
+void Bar::LowMemory() { // once, as it starts running out
+    Log("memory is running low");
+    for (Bar* b : Docks()) {
+        bool folded = b->full || b->Grown() - b->PeekH() - b->CallH() < 0.5f; // a panel on its way shut still draws its icons: it lets go once the dock has been still
+        if (folded) b->Trim();
+        b->BookTuck(); // one already tucked away draws no frame to book it
+    }
+    gfx::GivePages(); // once for them all
 }
 
 Color Bar::Tint(float k) const {
@@ -1274,6 +1502,7 @@ Theme Bar::Make(Seed s) const { // island's materials: its own look, or the one 
 
 void Bar::SyncLook() {
     look = prefs::IslandLook(setNow == 1); // following astraeus: the theme of its that matches this one
+    if (bool win = UsesWinAccent(); win != winAccentOn) winAccentOn = win, PostMessageW((lead ? lead : this)->hwnd, WM_APP_ACCENT, 0, 0); // read and watched after this frame, or let go
     bool follow = cfg.accent == prefs::Settings::kFollow; // island's accent: its own color, the wallpaper's, or the bar's pick
     bool fixed = follow ? look.accentFixed : cfg.accent == 1;
     if (fixed) shellSeed = theme::FromCol(Color::Rgb((uint32_t)(follow ? look.accentHex : cfg.accentHex))), wallSeeded = false;
@@ -1288,7 +1517,8 @@ void Bar::SyncLook() {
         if (Seconds() - revealAskAt > kRevealWait) RevealApply(); // the frame never came: no holding the look back
         return;
     }
-    if (RevealWanted(next)) { // the next frame is drawn in the old look into memory, then the new one pours in over it
+    bool seen = RevealWanted(next), pours = seen && mem::Now() < mem::Small; // the pour holds a picture of the whole screen: short of memory, it's the plain crossfade
+    if (pours) { // the next frame is drawn in the old look into memory, then the new one pours in over it
         revealTo = next;
         revealStage = 1;
         revealAskAt = Seconds();
@@ -1298,6 +1528,36 @@ void Bar::SyncLook() {
     }
     SetShell(next);
     if (coverTint) SetMedia(Make(mediaSeed));
+    if (seen) Redraw(); // the crossfade's first frame, booked as the pour's is
+}
+
+bool Bar::UsesWinAccent() const {
+    if (cfg.accent == prefs::Settings::kFollow ? look.accentWin : cfg.accent == 1 && cfg.accentWin) return true;
+    return cfg.appsTheme && cfg.otherSet.accent == 1 && cfg.otherSet.accentWin; // the theme waiting its turn keeps up too
+}
+
+void Bar::OnWinAccent() {
+    const std::vector<Bar*>& docks = Docks();
+    for (Bar* b : docks) b->winAccentOn = b->UsesWinAccent();
+    if (std::none_of(docks.begin(), docks.end(), [](const Bar* b) { return b->winAccentOn; })) return winAccent.Stop();
+    winAccent.Watch(hwnd, WM_APP_ACCENT);
+    int hex = winAccent.Read();
+    if (hex < 0) return; // windows won't say: the last one stays
+    prefs::KeepWinAccent(hex);
+    for (Bar* b : docks)
+        if (b->TakeWinAccent(hex)) b->SyncLook(), b->Redraw();
+}
+
+bool Bar::TakeWinAccent(int hex) {
+    auto take = [this, hex](int accent, int win, int& kept, bool apps) {
+        if (accent != 1 || !win || kept == hex) return false;
+        kept = hex;
+        if (!apps || cfg.appsTheme) prefs::SaveAccentHex(hex, apps); // astraeus, following us, reads it there. a second theme that's switched off isn't written: it would no longer start as the desktop's
+        return true;
+    };
+    bool shows = take(cfg.accent, cfg.accentWin, cfg.accentHex, setNow == 1);
+    take(cfg.otherSet.accent, cfg.otherSet.accentWin, cfg.otherSet.accentHex, setNow == 0);
+    return shows || (cfg.accent == prefs::Settings::kFollow && look.accentWin && look.accentHex != hex);
 }
 
 bool Bar::SyncWallTone() {
@@ -1393,8 +1653,6 @@ void Bar::FollowNotifs() {
     LoadNotifs();
 }
 
-bool Bar::PillsLive() const { return !lead && cfg.pills && !full && !Quiet() && (cfg.pillsOwn || !FindWindowW(L"AstraeusHost", nullptr)); } // astraeus running: it shows the notification, not us, unless they're kept here
-
 void Bar::OnPins() {
     pins::Rearm(pinsEv);
     if (!tasks) return;
@@ -1411,7 +1669,7 @@ void Bar::OnPrefs() {
     islandHere = prefs::IslandInstalled(); // its settings just changed: it may have just been installed
     if (bool q = Quiet(); q != dnd) { // switched in astraeus
         dnd = q;
-        if (q) pillUp = false;
+        if (q) HushPills(false);
         if (!moon) Banners(cfg.pills || q);
     }
     SetArtBg(prefs::ReadShared(prefs::kMediaArtBg, 0) != 0); // flipped in astraeus
@@ -1419,6 +1677,7 @@ void Bar::OnPrefs() {
     bool glassNow = glass != nullptr;
     SyncLook();
     if (ctx && Frosted() != glassNow) FreeDev(); // island went into or out of glass, and the bar follows it
+    if (!moon) SyncHud(); // its own volume pill went on or off: the keys are its, or ours again
     Redraw();
 }
 
@@ -1461,6 +1720,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             taskbar::Take();
             ClaimTray(); // the new explorer tray came up in front of ours
             HaloIcon(true);
+            warmTries = 0, SetTimer(hwnd, kWarmTimer, kWarmDelayMs, nullptr); // the new explorer's tray buttons too, or the next click on the chevron waits for them
             SetTimer(hwnd, kReserveTimer, kReserveSettleMs, nullptr); // its strip goes once it auto-hides: drop back to the bottom then
         }
         return 0;
@@ -1513,7 +1773,10 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         Redraw();
         return 0;
     case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE && hexFor >= 0) hexBack = nullptr, EndHex(true), Redraw(); // clicked into another app: it keeps the keyboard
+        if (LOWORD(wp) == WA_INACTIVE && hexFor >= 0) { // clicked into another app: it keeps the keyboard
+            hexBack = nullptr, EndHex(true), Redraw();
+            if (AnyOpen() && !closeArmed) SetTimer(hwnd, kCloseTimer, kSetCloseMs, nullptr), closeArmed = true; // the typing had kept settings open with the mouse gone
+        }
         if (LOWORD(wp) == WA_INACTIVE && panelKeys) panelKeys = false, panelBack = nullptr, ui.Unfocus(), Redraw(); // clicked away: the keyboard left the panel
         if (LOWORD(wp) == WA_INACTIVE && dockKey >= 0) dockKey = -1, keyBack = nullptr, Redraw(); // clicked away: the keyboard left the dock
         if (LOWORD(wp) == WA_INACTIVE && (launchOpen || (Typing() && !editing)) && !clipMenuUp) SetPanel(Panel::None); // clicked away: the launcher goes, as start does
@@ -1527,7 +1790,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         D2D1_POINT_2F p = ToDip(lp);
         TrackLeave();
-        input.mouse = p;
+        Feed({MouseStep::kMove, p});
         POINT cur{};
         GetCursorPos(&cur);
         bool moved = cur.x != parkedAt.x || cur.y != parkedAt.y; // a cursor left resting on the edge would bounce the dock up and down forever
@@ -1554,7 +1817,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
         tracking = false;
-        input.mouse = {-1e6f, -1e6f}; // park offscreen to clear hover
+        Feed({MouseStep::kMove, {-1e6f, -1e6f}}); // park offscreen to clear hover
         parkedAt = {LONG_MIN, LONG_MIN}; // the cursor went: coming back to that same spot is a real call
         if (peek || topPeek) SetTimer(hwnd, kPeekTimer, kPeekMs, nullptr); // called up from the edge: tuck away again a moment after the mouse goes
         KillTimer(hwnd, kHoverTimer);
@@ -1564,34 +1827,34 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN:
         SetCapture(hwnd); // keep getting moves outside the window while held
-        input.mouse = input.pressPos = ToDip(lp);
-        input.pressed = input.down = true;
+        pressHeld = true;
+        Feed({MouseStep::kPress, ToDip(lp)});
         Redraw();
         return 0;
     case WM_LBUTTONUP:
         BelowIsland(); // a click can lift the bar over astraeus
-        input.mouse = ToDip(lp);
-        input.released = true;
-        input.down = false;
+        pressHeld = false; // before the capture goes, or that reads as a second release
+        Feed({MouseStep::kRelease, ToDip(lp)});
         ReleaseCapture();
         Redraw();
         return 0;
     case WM_CAPTURECHANGED:
-        if (input.down) { // synthesize a release so nothing sticks
-            input.down = false;
-            input.released = true;
+        if (pressHeld) { // synthesize a release so nothing sticks
+            pressHeld = false;
+            Feed({MouseStep::kRelease, mouseNext.empty() ? input.mouse : mouseNext.back().at});
             Redraw();
         }
         return 0;
+    case WM_RBUTTONDOWN:
+        if (mediaOpen || Inside(mediaR, ToDip(lp))) Player().RefreshSources(); // what the other apps play is read by the time the release opens the song's menu
+        return 0;
     case WM_MBUTTONUP:
-        input.mouse = ToDip(lp);
-        midClick = true;
+        Feed({MouseStep::kMiddle, ToDip(lp)});
         Redraw();
         return 0;
     case WM_RBUTTONUP:
         BelowIsland();
-        input.mouse = ToDip(lp);
-        input.rclick = true;
+        Feed({MouseStep::kRight, ToDip(lp)});
         Redraw();
         return 0;
     case WM_MOUSEWHEEL:
@@ -1605,10 +1868,10 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, wp); // all timers are one-shot
         switch (wp) {
         case kPreviewTimer:
-            if (!hoverApp.empty()) ShowPreview();
+            if (!hoverApp.empty()) ShowPreview(), NoteOpen();
             break;
         case kPreviewHideTimer:
-            if (hoverApp.empty() && !card.Hovered()) card.Hide();
+            if (hoverApp.empty() && !card.Hovered()) card.Hide(), NoteOpen(); // no frame may come for a while
             break;
         case kNotifPollTimer:
             if (int64_t s = sys::NotifStamp(); s != notifStamp) {
@@ -1622,7 +1885,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (notifPolling) SetCoalescableTimer(hwnd, kNotifPollTimer, kNotifQuickMs, nullptr, 500);
             break;
         case kAppsTimer:
-            LoadApps(false); // a while after start, in the background: names for search; icons only once the launcher opens, so they don't sit in memory
+            if (mem::Now() < mem::Small) LoadApps(false); // a while after start, in the background: names for search; icons only once the launcher opens, so they don't sit in memory. short of memory, the names wait for it too
             break;
         case kNotifReadTimer:
             LoadNotifs();
@@ -1630,13 +1893,16 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 if (b != this) b->FollowNotifs(); // one watch: the moons read when it fires
             break;
         case kPillTimer:
-            pillUp = false;
-            Redraw();
+            OnPillTimer();
             break;
         case kGhostTimer:
             SyncGhosts();
             break;
         case kWarmTimer:
+            if (!took) { // windows has its taskbar back: hands off
+                KillTimer(hwnd, kWarmTimer), warmTries = 0;
+                break;
+            }
             if (warmTries == 0) overflow::WarmStart();
             if (overflow::WarmStep(++warmTries >= kWarmTries)) KillTimer(hwnd, kWarmTimer), warmTries = 0;
             else SetTimer(hwnd, kWarmTimer, kWarmStepMs, nullptr);
@@ -1660,7 +1926,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case kUpdateTimer:
-            updater.Check(hwnd, WM_APP_UPDATE);
+            if (cfg.autoUpdate) updater.Check(hwnd, WM_APP_UPDATE); // off: only when asked
             SetCoalescableTimer(hwnd, kUpdateTimer, kUpdateEveryMs, nullptr, 60 * 1000);
             break;
         case kCalWaitTimer:
@@ -1684,8 +1950,8 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kTitleTimer);
             titleArmed = false;
             topAsk = fullNext = needsFrame = true;
-            if (eco) sys::SetEco(eco = false);
-            Arm(0);
+            if (ecoNow) sys::SetEco(ecoNow = false);
+            Wake();
             break;
         case kStatsTimer: // the load and the network, only while someone can see them
             if (!NeedsStats() && !HasWg(kWgNet)) break;
@@ -1708,9 +1974,14 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             StepFocus();
             break;
         case kFaceTimer: // a face's minute or second came round
-            faces::state::TimerCheck();
             if (!StatsUnseen()) Redraw();
             FaceTick();
+            break;
+        case kBellTimer:
+            OnBell();
+            break;
+        case kMeetTimer:
+            OnMeet(true);
             break;
         case kClipTimer:
             OnClipboard(); // a calendar link being waited for
@@ -1725,7 +1996,12 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (clip::History().dirty) clip::History().Save();
             break;
         case kShadeTimer:
-            KillTimer(hwnd, kShadeTimer);
+            if (lastBusy && shadeWaits < kShadeWaitsMax) {
+                ++shadeWaits;
+                SetTimer(hwnd, kShadeTimer, kShadeWaitMs, nullptr);
+                break;
+            }
+            shadeWaits = 0;
             SampleShade();
             break;
         case kLyricTimer:
@@ -1750,10 +2026,11 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case kClockTimer:
             ArmClock();
+            StepWater();
             if (!Hidden()) Redraw(); // tucked away: the frame that brings the dock back draws the new minute
             break;
         case kRescanTimer: // the main dock's alone: every dock shows the one list
-            tasks->Rescan();
+            Walk(*tasks);
             for (Bar* b : coverBars) {
                 b->icons.Keep(tasks->Apps());
                 for (const auto& a : tasks->Apps()) b->icons.Get(nullptr, a, b->IconPx()); // read new icons now, not in the middle of a frame
@@ -1771,6 +2048,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kCloseTimer: {
             closeArmed = false;
+            if (songMenuUp || backupUp) break; // armed again once the menu or the dialog is gone
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt); // leave messages can lie, the cursor can't
@@ -1778,7 +2056,23 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case kIdleTimer: Idle(); break;
-        case kTrimTimer: Trim(); break;
+        case kTrimTimer:
+            Trim();
+            if (AllAway()) gfx::GivePages(); // a dock in use on another screen keeps its pages
+            break;
+        case kSweepTimer: Sweep(); break;
+        case kStartTimer:
+            if (framing || std::any_of(Docks().begin(), Docks().end(), [](const Bar* b) { return !b->Hidden() && (b->HeldOpen() || b->Easing()); })) {
+                SetCoalescableTimer(hwnd, kStartTimer, kStartMs, nullptr, kFreeSlackMs); // in use: a little later
+                break;
+            }
+            gfx::GiveHeap(), gfx::GivePages();
+            break;
+        case kFreeTimer:
+            tuckBooked = false;
+            if (full || TuckedAway()) FreeAway(); // looked at again: memory may have come back, or the dock be on its way out
+            if (AllAway()) gfx::GivePages();
+            break;
         case kDevTimer: Redraw(); break;
         case kHideTimer:
             if (!moon) taskbar::Hide();
@@ -1798,16 +2092,18 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             PostQuitMessage(2); // every screen's docks made afresh, windows' taskbar kept hidden meanwhile
             break;
         case kStatusTimer: {
+            if (!moon && mem::Look()) LowMemory(); // before the early way out: behind a game is when memory runs short. two quick questions to windows, no disk
             if (AllAway()) { // every screen behind a game: no reads at all, the poller and its drives stay asleep; SetFull(false) catches up
                 SetCoalescableTimer(hwnd, kStatusTimer, kStatusMs, nullptr, 1000);
                 break;
             }
             PollStatus();
+            if (!moon) SyncHud(); // speakers came, went or were switched, or astraeus did
             if (!moon) SyncDesk(); // mixer groups made in astraeus, or astraeus gone and its job ours
             radios.Recheck(); // throttled inside, and nothing once both radios are known
-            if (HasWg(kWgWeather)) RefreshWx(); // cached for half an hour: fetches only when that's up
+            if (WantsWx()) RefreshWx(); // cached for half an hour: fetches only when that's up
             if (HasWg(kWgPhoto) && shadeTick % 360 == 0) PickPhoto(); // another picture each hour
-            if (HasWg(kWgFiles) && shadeTick % 6 == 0 && !(wgOpen && wgKind == kWgFiles) && !Hidden()) LoadFiles(L""); // the newest download, each minute
+            if (HasWg(kWgFiles) && shadeTick % 6 == 0 && !(wgOpen && (wgKind == kWgFiles || wgKind == kWgFolder)) && !Hidden()) LoadFiles(FOLDERID_Downloads); // the newest download, each minute
             if (++shadeTick % 3 == 0 || ClearDock()) SampleShade(); // clear's ink has more riding on it: every tick. a page can scroll from dark to white without any window moving; a screen read is costly, so every 30 s
             BelowIsland(); // astraeus may have started since: its hover strip goes back over the top bar
             if (auto was = promoted; SyncPromoted(), promoted != was) Redraw(); // an icon moved in or out of the taskbar in windows' settings
@@ -1822,6 +2118,8 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == Tasks::kTitle) { // a terminal or player can retitle every second: nothing moved, nothing to cover or relayout
             if (card.Shown()) ShowPreview();
             if (!full && TopOn() && Shows(kModTitle) && !titleArmed) titleArmed = true, SetTimer(hwnd, kTitleTimer, kTitleMs, nullptr); // a spinner in a title: at most a few top bar frames a second
+        } else if (wp == Tasks::kNamed) {
+            tasks->TakeNames(); // tells every dock if one of its apps is called something else now
         } else if (wp == Tasks::kIsland) {
             BelowIsland();
         } else if (wp == Tasks::kOverflow) {
@@ -1847,7 +2145,6 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (card.Shown()) ShowPreview(); // titles and windows change under the card
             CheckCovered();
             SyncLang(); // a different app in front may type in a different layout
-            SyncDesktops(); // a desktop switch brings another window to the front
             if (int ai = tasks->AppOf(tasks->Fore()); ai >= 0 && unread.count(tasks->Apps()[ai].key)) SeeNotifs(tasks->Apps()[ai].key); // its notifications were seen
             if (!Unseen()) Redraw(); // a title ticking every second behind a maximized window wakes nothing
         }
@@ -1882,9 +2179,11 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         trayShown = shown;
         return 0;
     }
+    case WM_APP_GHOSTS:
+        OnGhosts(lp);
+        return 0;
     case WM_APP_CAL:
-        if (wp == 1) cals.Sync(hwnd, WM_APP_CAL, 0); // a link came in while the last fetch ran: fetched now
-        if (calOpen) Redraw();
+        OnCals(wp == 1);
         return 0;
     case WM_APP_UPDATE:
         OnUpdate(wp);
@@ -1928,6 +2227,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         OnApps(wp, lp);
         return 0;
     case WM_KEYDOWN:
+        if (FindKey(wp)) return 0;
         if (panelKeys && passFor.empty() && mixName < 0 && hexFor < 0 && !launchOpen && !Typing() && KeyNav(wp, lp)) {
             Redraw();
             return 0;
@@ -1942,19 +2242,13 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             delete got;
             if (notifSeen.empty()) SeeNotifs(L""); // what was there before the bar started isn't news
             CountUnread();
-            int64_t top = 0;
-            const sys::Notif* fresh = nullptr;
-            for (const auto& n : notifs)
-                if (n.id > top) top = n.id, fresh = &n;
+            int64_t top = 0, was = pillSeen;
+            for (const auto& n : notifs) top = (std::max)(top, n.id);
             if (pillSeen == 0) pillSeen = top; // the first read: nothing in it is new
-            else if (fresh && top > pillSeen) { // something new: a pill, unless the user asked for quiet or is in a fullscreen app
+            else if (top > pillSeen) { // something new: a pill, unless the user asked for quiet or is in a fullscreen app
                 pillSeen = top;
                 if (Hush()) Banners(true); // an app notifying for the first time has a switch of its own now: its next banner stays hidden too
-                if (cfg.pills && !moon && !Quiet() && !full && (cfg.pillsOwn || !FindWindowW(L"AstraeusHost", nullptr))) { // astraeus running: it shows the notification, not us, unless they're kept here
-                    pillNote = *fresh;
-                    pillUp = true;
-                    SetTimer(hwnd, kPillTimer, kPillMs, nullptr);
-                }
+                if (PillsLive()) RiseNotifs(was);
             }
         }
         notifLoading = false;
@@ -1979,8 +2273,16 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         OnMedia();
         return 0;
     case WM_APP_MENU: // wparam: 0 the power user menu, 1 power, 2 the recycle bin
-        wp == 1 ? ShowPowerMenu() : wp == 2 ? BinMenu() : wp == 3 ? ShowUserMenu() : wp == 4 ? AppMenu() : wp == 5 ? ClipMenu() : wp == 6 ? ClipDragOut() : ShowMenu();
+        wp == kMenuSong ? SongMenu() : wp == kMenuVersions ? VersionsMenu() : wp == kMenuDesk ? DesktopMenu() : wp == 1 ? ShowPowerMenu() : wp == 2 ? BinMenu() : wp == 3 ? ShowUserMenu() : wp == 4 ? AppMenu() : wp == 5 ? ClipMenu() : wp == 6 ? ClipDragOut() : ShowMenu();
+        if ((wp == kMenuSong || wp == kMenuVersions) && mediaOpen && !closeArmed) SetTimer(hwnd, kCloseTimer, kCloseMs, nullptr), closeArmed = true; // the mouse left the player for the menu: it goes now, unless the mouse is back on it
         BelowIsland(); // a menu brings its owner to the front: astraeus goes back on top
+        return 0;
+    case WM_APP_BACKUP:
+        RunBackup(wp);
+        BelowIsland(); // a menu brings its owner to the front
+        return 0;
+    case WM_APP_DOCKACT:
+        RunDockActs();
         return 0;
     case WM_WINDOWPOSCHANGED: // something raised the bar (a menu, the shell, our own topmost call): astraeus' strip goes back on top
         if (!lowering && !(reinterpret_cast<WINDOWPOS*>(lp)->flags & SWP_NOZORDER)) BelowIsland();
@@ -1998,8 +2300,58 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         for (Bar* b : Docks())
             if (!b->FaceKinds().empty() && !b->StatsUnseen()) b->Redraw();
         return 0;
+    case WM_APP_ACCENT:
+        OnWinAccent();
+        return 0;
     case WM_APP_ICON:
         if (icons.Deliver(lp)) Redraw();
+        return 0;
+    case WM_APP_LIVE:
+        SyncLive();
+        return 0;
+    case WM_APP_BATTERY:
+        OnBattery(lp);
+        return 0;
+    case WM_APP_PROCS:
+        OnProcs(lp);
+        return 0;
+    case WM_APP_NET:
+        OnNet(lp);
+        return 0;
+    case WM_APP_WANIP:
+        OnWan(wp, lp);
+        return 0;
+    case WM_APP_INUSE:
+        OnInUse(wp == 1);
+        return 0;
+    case WM_APP_VOLUME:
+        OnVolume((float)wp / 1000, lp != 0);
+        return 0;
+    case WM_APP_BRIGHTNOW:
+        OnBrightness((int)wp);
+        return 0;
+    case WM_APP_WS:
+        OnWorkspaces();
+        return 0;
+    case WM_APP_DOWNLOADS:
+        OnDownloads();
+        return 0;
+    case WM_TIMECHANGE:
+        if (!moon) OnMeet(true); // the next reminder was booked by the old clock
+        break;
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMRESUMEAUTOMATIC && !moon) OnMeet(true); // timers stood still while the pc slept
+        if (wp != PBT_POWERSETTINGCHANGE || !lp) break;
+        OnPower(*reinterpret_cast<const POWERBROADCAST_SETTING*>(lp));
+        return TRUE;
+    case WM_APP_FILES:
+        OnFiles(lp);
+        return 0;
+    case WM_APP_DRIVES:
+        OnDrives(lp);
+        return 0;
+    case WM_APP_CLIPVIEW:
+        OnClipView(lp);
         return 0;
     case WM_APP_PHOTO: {
         struct Pic {
@@ -2012,16 +2364,17 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_WINKEY:
-        if (wp == kKeyNext || wp == kKeyBack) FocusDock(wp == kKeyNext ? 1 : -1);
-        else if (wp == kKeyTray) OpenOverflow(); // windows' own tray flyout: it takes the keyboard itself
-        else if (wp == kKeyStart) {
+        if (wp == keyhook::kKeyNext || wp == keyhook::kKeyBack) FocusDock(wp == keyhook::kKeyNext ? 1 : -1);
+        else if (wp >= keyhook::kKeyExtra && wp < keyhook::kKeyExtra + std::size(kVolKeys)) OnVolumeKey((int)(wp - keyhook::kKeyExtra));
+        else if (wp == keyhook::kKeyTray) OpenOverflow(); // windows' own tray flyout: it takes the keyboard itself
+        else if (wp == keyhook::kKeyStart) {
             if (launchOpen) SetPanel(Panel::None); // again: it goes, as start does
             else if (cfg.launcher) Anchor(W / 2, false), OpenLauncher();
         }
         else if (tasks && (int)wp < (int)tasks->Apps().size()) tasks->Click((int)wp); // start it, bring it up, or tuck it away, as windows' taskbar does
         return 0;
     case WM_DEVICECHANGE:
-        if (HasWg(kWgDrives) && (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE)) LoadDrives(), Redraw(); // a stick came or went
+        if (HasWg(kWgDrives) && (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE)) LoadDrives(); // a stick came or went
         return TRUE;
     case WM_APP_HALOICON:
         if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) rest::ShowMenu(hwnd);
@@ -2047,12 +2400,16 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_PICK:
         OnPick(wp, lp);
         return 0;
+    case WM_APP_SHADE:
+        TakeBehind(wp, lp);
+        return 0;
     case WM_APP_POLLED:
         OnPolled(lp);
         return 0;
     case WM_APP_RESTYLE:
         if (ctx && Frosted() != (glass != nullptr)) FreeDev(); // into or out of glass: a different composition tree
         if (wp) {
+            card.Free(); // its size and colors may be the old ones
             Place(); // a new size or strip
             if (!TopAuto()) topPeek = topCovered = false;
             CheckCovered();
@@ -2068,7 +2425,9 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == ABN_POSCHANGED && !reserving && barPx > 0) SetTimer(hwnd, kPosTimer, 250, nullptr); // a burst of moves, one look: answering each one starts a ping-pong with explorer
         return 0;
     case WM_SETTINGCHANGE:
+        if (!wp && lp && !wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet")) icons.Again(), Redraw(); // light or dark: store apps have a picture for each
         if (!moon) ApplyAccess(); // high contrast or the text size may be what changed
+        if (wp == SPI_SETCLIENTAREAANIMATION) SyncLook(); // reduced motion, where windows decides it
         if (wp == SPI_SETDESKWALLPAPER && (SyncWall() | SyncWallTone())) { // both, always
             SetShell(MakeShell());
             Redraw();
@@ -2090,6 +2449,7 @@ LRESULT Bar::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ENDSESSION:
         if (wp) {
             taskbar::Give(); // the process may not get to run its exit path
+            if (tray) tray->SaveDue(); // after the taskbar, which matters more
             PostQuitMessage(0);
         }
         return 0;
@@ -2145,6 +2505,29 @@ bool Bar::Pass(const D2D1_RECT_F& area, const std::function<void()>& draw) {
     return hr != D2DERR_RECREATE_TARGET;
 }
 
+namespace {
+uint32_t CardMark() { // an unseen control ahead of the card's own: those before it in the frame's list are the top bar's and the dock's
+    static const uint32_t id = Ui::Id("card.mark");
+    return id;
+}
+
+bool Empty(const D2D1_RECT_F& r) { return r.right <= r.left; }
+bool Apart(const D2D1_RECT_F& a, const D2D1_RECT_F& b) { return Empty(a) || Empty(b) || a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top; }
+}
+
+bool Bar::HitsApart(bool ofCard) const { // a pass left out keeps its controls by where they sit: rows scrolled out of a panel would land among the dock's, or be lost
+    const auto& all = ui.Items();
+    auto mark = std::find_if(all.begin(), all.end(), [](const Ui::Item& i) { return i.id == CardMark(); });
+    if (mark == all.end()) return false; // no panel was drawn, or a screen reader has it all drawn
+    D2D1_RECT_F area = ofCard ? drawnCard : Union(drawnBottom, wegHit);
+    for (auto i = all.begin(); i != all.end(); ++i) {
+        D2D1_POINT_2F at = {i->r.left, i->r.top};
+        bool own = (i >= mark) == ofCard, in = Inside(area, at);
+        if (own != in && !(own && !ofCard && Inside(drawnTop, at))) return false; // the top bar's are in neither place, and not at stake
+    }
+    return true;
+}
+
 void Bar::DrawCard(const Theme& t, ID2D1Geometry* shape) { // the open dropdown, drawn where it was always laid out and moved by cardOff
     if (!shape) return;
     D2D1_MATRIX_3X2_F was;
@@ -2153,6 +2536,7 @@ void Bar::DrawCard(const Theme& t, ID2D1Geometry* shape) { // the open dropdown,
     D2D1_POINT_2F m = input.mouse, p = input.pressPos;
     input.mouse = {m.x - cardOff.x, m.y - cardOff.y}, input.pressPos = {p.x - cardOff.x, p.y - cardOff.y}; // the panels test the mouse in their own layout
     ui.Shift(cardOff);
+    if (!access.Listening()) ui.Button(CardMark(), Rect(pill.left + 1, pill.top + 1, 0, 0)), ui.NoStop(); // no size: never under the mouse, no stop for the keyboard, and kept from a reader
     PaintShape(shape, t);
     DrawPlayer(shape);
     DrawTrayGrid(t, shape);
@@ -2170,20 +2554,52 @@ void Bar::DrawCard(const Theme& t, ID2D1Geometry* shape) { // the open dropdown,
     ctx->SetTransform(was);
 }
 
+bool Bar::NextMessage(MSG* m) {
+    for (;;) {
+        if (PeekMessageW(m, nullptr, 0, 0, PM_REMOVE)) return m->message != WM_QUIT;
+        HANDLE waits[MAXIMUM_WAIT_OBJECTS - 1];
+        Bar* whose[MAXIMUM_WAIT_OBJECTS - 1];
+        DWORD n = 0;
+        for (Bar* b : Docks())
+            if (!framing && b->needsFrame && n < std::size(waits)) whose[n] = b, waits[n++] = b->frameWait;
+        DWORD r = MsgWaitForMultipleObjectsEx(n, n ? waits : nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (r < WAIT_OBJECT_0 + n) whose[r - WAIT_OBJECT_0]->Frame();
+        else if (r == WAIT_FAILED) return GetMessageW(m, nullptr, 0, 0) > 0; // no spinning on a wait that can't be had
+    }
+}
+
 void Bar::Frame() {
+    struct Framing {
+        bool was = framing;
+        Framing() { framing = true; }
+        ~Framing() { framing = was; }
+    } inside;
+    armed = false; // this is the one that was booked
     if (full) { // hidden behind a fullscreen app: no frames until it's gone
         if (revealStage == 1) RevealApply(); // nobody would see it pour: the look just comes in
         needsFrame = false;
         return;
     }
+    if (parked && !ctx && TuckedAway() && !input.down && !EdgeWaits() && mouseNext.empty() && input.wheel == 0) { // still out of sight: no device just to draw nothing. what changed is drawn as it comes out
+        needsFrame = false;
+        SetTimer(hwnd, kIdleTimer, kIdleMs, nullptr);
+        return;
+    }
+    if (parked) parked = false, rowW = 0; // at its length now, no stretch from the one it had
     double now = Seconds();
-    float dt = lastFrame > 0 ? (float)(std::min)(now - lastFrame, 0.05) : 1 / 60.0f; // clamp so a stall doesn't jump the springs
+    bool fresh = !ctx;
+    double passed = lastFrame > 0 ? (std::min)(now - lastFrame, 0.05) : 1 / hz; // clamp so a stall doesn't jump the springs
+    double shown = std::round(passed * hz); // frames are shown whole refreshes apart, however late each one woke
+    constexpr double kOffBeat = 0.25; // further off than this, it wasn't waiting for the refresh
+    if (shown >= 1 && std::fabs(passed * hz - shown) < kOffBeat) passed = shown / hz;
+    float dt = (float)(lastBusy ? passed : (std::min)(passed, 1 / hz)); // out of rest: one refresh's step, or everything starts with a jump
     lastFrame = now;
     if (!EnsureDev()) {
         Log("frame: no device");
         Retry();
         return;
     }
+    double madeIn = Seconds() - now;
     SyncCover();
     bool themes = StepTheme(dt);
     if (revealStage == 1 && !revealSnap) { // the old look's frame goes here, the whole window's size, once
@@ -2194,9 +2610,12 @@ void Bar::Frame() {
     themes = RevealStep(dt) || revealStage == 1 || themes; // a pour under way keeps every frame whole
     bool springs = StepSprings(dt);
     bool easing = Layout(dt); // the toolbar's, the dock's and a dropdown's bounds for this frame, known before anything is drawn
+    cardMoving = cardMoving || springs;
+    SyncWords();
+    SyncArtBg();
     skyDrift = (shellNow.stars || shellNow.chrome) && !look.reduceMotion; // starfall's orb and chrome's lights: frozen where they are unless a bar is hovered or a dropdown hangs open
     bool orbTopLive = skyDrift && (Inside(drawnTop, input.mouse) || (AnyOpen() && cardDown));
-    bool orbBotLive = skyDrift && (Inside(drawnBottom, input.mouse) || Inside(wegHit, input.mouse) || (AnyOpen() && !cardDown));
+    bool orbBotLive = skyDrift && (Inside(drawnBottom, input.mouse) || Inside(wegHit, input.mouse) || Inside(drawnCard, input.mouse) || (AnyOpen() && !cardDown));
     constexpr float kStudioIn = 9, kStudioOut = 12; // the editor comes up softly and goes a little quicker
     float studioWas = studioK;
     if (look.reduceMotion) studioK = editing ? 1.0f : 0.0f;
@@ -2204,7 +2623,9 @@ void Bar::Frame() {
     float tourWas = tourK;
     if (look.reduceMotion) tourK = tourStep >= 0 ? 1.0f : 0.0f;
     studioMoving = anim::Approach(tourK, tourStep >= 0 ? 1.0f : 0.0f, kStudioIn, dt) || tourK != tourWas || studioMoving; // the tour fades as the editor does
+    NoteOpen();
     if (studioWas > 0.001f && !Studio()) SetTimer(hwnd, kShadeTimer, 500, nullptr); // the editor's gone: a clear dock's ink is read again off the wallpaper
+    if (behindWanted) AskBehind(); // its place is known now, and nothing of it has shown yet
     bool fullFrame = fullNext || springs || themes || easing || studioMoving || FullPass() || Inside(mediaR, input.mouse) || !mediaCalm || AnyOpen() || card.Shown() || orbTopLive || orbBotLive; // the fast frames repaint only a dock at rest: a fading hover, a panel's or a card's shadow over the dock would show as a lighter square
 
     const Theme& t = shellNow;
@@ -2215,12 +2636,11 @@ void Bar::Frame() {
     const Theme& tTop = clear ? clearTop : t;
     const Theme& tBot = ownInk ? dockInk : t;
     if (!fullFrame) { // only the toolbar's little bars could have moved: step them first, and draw nothing at all if no bar moved by half a pixel
-        barsMoving = StepBars(dt, now);
-        bool visible = false;
-        for (int i = 0; i < 4; ++i) visible = visible || std::fabs(bars[i] - barsDrawn[i]) * 11 > 0.5f;
-        if (!visible) {
+        barsMoving = StepBars((float)passed, now);
+        lastBusy = false;
+        if (!BarsStirred()) {
             needsFrame = barsMoving;
-            if (needsFrame) Arm(ambientSync / hz);
+            if (needsFrame) Arm(ambientSync);
             else SetTimer(hwnd, kIdleTimer, kIdleMs, nullptr);
             return;
         }
@@ -2245,35 +2665,47 @@ void Bar::Frame() {
         }
         Present();
         needsFrame = barsMoving;
-        if (needsFrame) Arm(ambientSync / hz);
+        if (needsFrame) Arm(ambientSync);
         else SetTimer(hwnd, kIdleTimer, kIdleMs, nullptr);
         return;
     }
 
-    // two small passes, never the whole screen: the toolbar with a dropdown hanging from it, then the dock with whatever rises over it
+    // small passes, never the whole screen: the toolbar with a dropdown hanging from it, the dock, and whatever rises over it
     fullNext = needsFrame = false; // anything drawn below that asks for a redraw sets these again, and they stick
     canvas->NewFrame();
     ComPtr<ID2D1Geometry> shape = Shape();
-    D2D1_RECT_F cardNow = CardOnScreen(), dockArea = DockArea(); // the dock, its shadow and its tooltips
-    D2D1_RECT_F top = Union(barR, cardDown ? cardNow : D2D1_RECT_F{}), bottom = Union(sink < 0.999f ? dockArea : D2D1_RECT_F{}, cardDown ? D2D1_RECT_F{} : cardNow);
-    D2D1_RECT_F topDirty = Inset(Union(top, drawnTop), -2, -2), botDirty = Inset(Union(bottom, drawnBottom), -2, -2);
+    D2D1_RECT_F cardNow = CardOnScreen(), over = cardDown ? D2D1_RECT_F{} : cardNow; // over: a panel standing on the dock or beside it
+    bool tight = !Empty(over) && Empty(tipNow) && revealStage == 0 && revealT >= 1 && !FullPass(); // a tooltip, also one just gone, and a look pouring in reach past the dock into the panel
+    D2D1_RECT_F dock = sink >= 0.999f ? D2D1_RECT_F{} : tight ? DockBody() : DockArea();
+    D2D1_RECT_F top = Union(barR, cardDown ? cardNow : D2D1_RECT_F{});
+    auto grow = [](const D2D1_RECT_F& r) { return Empty(r) ? r : Inset(r, -2, -2); };
+    D2D1_RECT_F topDirty = grow(Union(top, drawnTop)), dockDirty = grow(Union(dock, drawnBottom)), cardDirty = grow(Union(over, drawnCard));
+    bool split = !Empty(over) && Apart(dockDirty, cardDirty); // the dock and the panel each in a pass of its own, the empty room between left alone; where they'd wipe each other's pixels, one pass over both
     // each bar draws only when something there changed: hovering the dock leaves the top bar's pixels alone, and the other way round
     bool cardMoves = springs || Grown() > 0.5f;
     bool hear = access.Listening(); // a screen reader is here: this frame says what it draws, all of it
     canvas->Listen(hear);
     ui.Listen(hear);
     if (hear) allNext = true;
-    bool onTop = Inside(top, input.mouse), onBot = Inside(bottom, input.mouse) || Inside(wegHit, input.mouse);
+    barsMoving = StepBars((float)passed, now); // the song's little bars, stepped once whichever pass draws them
+    bool onTop = Inside(top, input.mouse), onBot = Inside(dock, input.mouse) || Inside(wegHit, input.mouse), onCard = Inside(over, input.mouse);
+    bool held = ui.Captured(); // a drag may leave the part it began on
+    bool stirred = barsRect.right > barsRect.left && mediaShow > 0.4f && BarsStirred(); // less of the song's spot than that has no bars yet
     bool drawTop = allNext || topAsk || themes || topLive || onTop || overTop || (cardDown && cardMoves) || easing || !Same(top, drawnTop);
-    bool drawBot = allNext || themes || botLive || onBot || overBot || (!cardDown && cardMoves) || easing || dragging || !Same(bottom, drawnBottom);
-    if (orbTopLive) orbTop = std::fmod(orbTop + dt, kOrbWrap), drawTop = true; // the orb moved: its bar repaints
-    if (orbBotLive) orbBot = std::fmod(orbBot + dt, kOrbWrap), drawBot = true;
-    if (top.right <= top.left && drawnTop.right <= drawnTop.left) drawTop = topLive = false; // nothing there and nothing left over: the pass would only clear clear pixels (the top bar is retired, so most frames)
-    if (bottom.right <= bottom.left && drawnBottom.right <= drawnBottom.left) drawBot = botLive = false; // the dock tucked away and already wiped
-    overTop = onTop, overBot = onBot;
+    bool drawDock = allNext || themes || botLive || onBot || overBot || dockEasing || dragging || held || stirred || orbBotLive || !Same(dock, drawnBottom);
+    bool drawCard = allNext || themes || cardLive || onCard || overCard || (!cardDown && springs) || easing || held || orbBotLive || !Same(over, drawnCard);
+    if (!split) drawDock = drawCard = drawDock || drawCard || (!cardDown && cardMoves);
+    if (!drawDock) drawDock = split && !HitsApart(false);
+    if (!drawCard) drawCard = split && !HitsApart(true);
+    if (orbTopLive) orbTop = std::fmod(orbTop + (float)passed, kOrbWrap), drawTop = true; // the orb moved: its bar repaints
+    if (orbBotLive) orbBot = std::fmod(orbBot + (float)passed, kOrbWrap);
+    if (Empty(topDirty)) drawTop = topLive = false; // nothing there and nothing left over: the pass would only clear clear pixels (the top bar is retired, so most frames)
+    if (Empty(dockDirty) && (split || Empty(cardDirty))) drawDock = botLive = false; // the dock tucked away and already wiped
+    if (Empty(cardDirty)) drawCard = cardLive = false;
+    overTop = onTop, overBot = onBot, overCard = onCard;
     allNext = topAsk = false;
-    barsMoving = StepBars(dt, now); // the song's little bars, stepped once whichever pass draws them
     ui.Begin(*canvas, input, dt, now);
+    ui.Passed((float)passed);
     bool ok = true;
     cursorNow = nullptr; // the editor's handles name theirs as they're drawn
     if (FullPass()) { // the dock's editor or the tour: one pass over the whole screen, the dim under the dock and the panel or card over it
@@ -2298,9 +2730,9 @@ void Bar::Frame() {
             if (tourK > 0.001f) DrawTour(t);
             ui.DrawFocus(t.accentHi, t.onAccent.Alpha(1));
         });
-        top = {}, bottom = all;
-        drawTop = topLive = false, drawBot = true;
-        botLive = ui.Busy() || ui.Ambient();
+        top = {}, dock = all, over = {};
+        drawTop = topLive = false, drawDock = drawCard = true;
+        botLive = cardLive = ui.Busy() || ui.Ambient();
     } else {
         skyT = orbTop;
         if (drawTop) ok = Pass(topDirty, [&] {
@@ -2314,27 +2746,46 @@ void Bar::Frame() {
         bool tb = ui.Busy(), ta = ui.Ambient();
         if (drawTop) topLive = tb || ta;
         ui.Quiet();
-        if (drawBot) tipNow = {}, trayAt.clear(); // the dock's pass names whatever is hovered again, and places the tray icons again
+        if (drawDock) tipNow = {}; // the dock's pass names whatever is hovered again
+        if (drawDock && (!split || drawCard)) trayAt.clear(); // and places the tray icons again; the panel's grid has some too
         skyT = orbBot;
-        if (!drawBot) ui.KeepHits(Union(drawnBottom, wegHit));
-        else ok = ok && Pass(botDirty, [&] {
+        auto weg = [&] {
             inkNow = ownInk ? &dockInk : nullptr;
             DrawWeg(tBot);
             inkNow = nullptr;
-            if (!cardDown) DrawCard(t, shape.Get());
+        };
+        if (!drawDock) ui.KeepHits(Union(drawnBottom, wegHit));
+        else ok = ok && Pass(split ? dockDirty : grow(Union(Union(dock, drawnBottom), Union(over, drawnCard))), [&] {
+            weg();
+            if (!split && !cardDown) DrawCard(t, shape.Get());
             ui.DrawFocus(t.accentHi, t.onAccent.Alpha(1));
         });
-        if (drawBot) botLive = ui.Busy() || ui.Ambient();
+        if (drawDock) botLive = ui.Busy() || ui.Ambient();
+        if (split) {
+            tb = tb || ui.Busy(), ta = ta || ui.Ambient();
+            ui.Quiet();
+            if (!drawCard) ui.KeepHits(drawnCard);
+            else ok = ok && Pass(cardDirty, [&] {
+                DrawCard(t, shape.Get());
+                ui.DrawFocus(t.accentHi, t.onAccent.Alpha(1));
+            });
+            if (drawCard) cardLive = ui.Busy() || ui.Ambient();
+        } else if (drawDock) {
+            cardLive = botLive && !Empty(over);
+        }
         ui.Merge(tb, ta);
+        if (tight && !Empty(tipNow)) fullNext = needsFrame = true; // a name came up past this pass's edge: the next one makes room for it
     }
     if (!drawTop) top = drawnTop; // untouched: the surface still holds what it held
-    if (!drawBot) bottom = drawnBottom;
+    if (!drawDock) dock = drawnBottom;
+    if (!drawCard) over = drawnCard;
     ui.End();
     if (hear) access.Publish(ui, *canvas, scale);
     if (panelKeys && !AnyOpen()) LeaveKeys(); // its panel closed: back to the app it came from
-    input.pressed = input.released = input.rclick = false;
+    input.pressed = input.released = input.lost = input.rclick = false;
     input.wheel = 0;
     midClick = false;
+    if (NextSteps()) fullNext = allNext = needsFrame = true; // what came behind that press or click gets the next frame
     if (!ok) {
         FreeDev();
         Retry();
@@ -2345,12 +2796,16 @@ void Bar::Frame() {
         fullNext = allNext = needsFrame = true;
         return;
     }
-    bool shrank = drawnTop.bottom > top.bottom + 1 || drawnBottom.top < bottom.top - 1 || drawnBottom.left < bottom.left - 1 || drawnBottom.right > bottom.right + 1;
-    drawnTop = top, drawnBottom = bottom;
-    if (shrank) { // a dropdown closed or the dock narrowed: hand its old tiles back
-        RECT keep[2];
+    auto shrunk = [](const D2D1_RECT_F& was, const D2D1_RECT_F& r) { return r.left > was.left + 1 || r.top > was.top + 1 || r.right < was.right - 1 || r.bottom < was.bottom - 1; };
+    bool shrank = drawnTop.bottom > top.bottom + 1 || (!tight && shrunk(drawnBottom, dock)) || shrunk(drawnCard, over); // the dock giving its tooltips' room up to a panel gets it back soon: no trim for that
+    drawnTop = top, drawnBottom = dock, drawnCard = over;
+    trimPending = trimPending || shrank;
+    if (trimPending && !springs && !easing) { // a dropdown closed or the dock narrowed: hand its old tiles back, once and not on every frame of the way
+        trimPending = false;
+        RECT keep[3];
         UINT n = 0;
-        for (const D2D1_RECT_F& k : {top, bottom}) {
+        bool apart = Apart(grow(dock), grow(over));
+        for (const D2D1_RECT_F& k : {top, apart ? dock : Union(dock, over), apart ? over : D2D1_RECT_F{}}) {
             if (k.right <= k.left) continue;
             RECT r = {(LONG)std::floor((k.left - 2) * scale), (LONG)std::floor((k.top - 2) * scale), (LONG)std::ceil((k.right + 2) * scale), (LONG)std::ceil((k.bottom + 2) * scale)};
             r.left = (std::max)(r.left, 0L), r.top = (std::max)(r.top, 0L);
@@ -2359,10 +2814,17 @@ void Bar::Frame() {
         }
         TrimSurface(keep, n);
     }
-    if (drawTop || drawBot) SyncMask(), Present();
+    if (behindHid && HidesBehind()) *behindHid = true, behindHid.reset(); // before it shows: a read not done by now is dropped
+    if (drawTop || drawDock || drawCard) SyncMask(), Present();
     if (statsParked && !StatsUnseen()) statsParked = false, SetTimer(hwnd, kStatsTimer, 1, nullptr); // back in sight: the numbers tick again at once
+    if (facesParked && !StatsUnseen()) facesParked = false, FaceTick(); // and the clocks
     devTries = 0; // a frame made it to the screen
-    Census(0xF0005, (drawTop ? 1 : 0) | (drawBot ? 2 : 0)); // which passes a full frame drew
+    if (fresh) {
+        char line[80];
+        sprintf_s(line, "device made in %.1f ms, its first frame up in %.1f ms", madeIn * 1000, (Seconds() - now) * 1000);
+        Log(line);
+    }
+    Census(0xF0005, (drawTop ? 1 : 0) | (drawDock ? 2 : 0) | (split && drawCard ? 4 : 0)); // which passes a full frame drew
     if (!took) { // really showing: only now does the windows taskbar step aside
         took = true;
         SetTimer(hwnd, kReserveTimer, kReserveSettleMs, nullptr); // once windows' taskbar has fully let go, the strip at the top is ours
@@ -2377,11 +2839,13 @@ void Bar::Frame() {
             using SetTm = BOOL(WINAPI*)(HWND);
             auto get = reinterpret_cast<GetTm>(GetProcAddress(u, "GetTaskmanWindow"));
             auto set = reinterpret_cast<SetTm>(GetProcAddress(u, "SetTaskmanWindow"));
-            if (get && set) taskmanWas = get(), set(hwnd); // explorer's, handed back on exit
+            if (HWND was = get && set ? get() : nullptr; was != hwnd) taskmanWas = was; // explorer's, handed back on exit. ours already when the taskbar is taken a second time
+            if (get && set) set(hwnd);
         }
         BelowIsland(); // taking the taskbar shuffled the topmost windows
     }
     SyncRegion();
+    BookTuck();
     hand = ui.Hand();
     if (menuWanted) {
         menuWanted = false;
@@ -2390,16 +2854,19 @@ void Bar::Frame() {
 
     bool asked = needsFrame; // a click during the frame asked for another (the player opening, say)
     bool busy = springs || themes || easing || studioMoving || ui.Busy() || asked;
-    bool ambient = ui.Ambient() || barsMoving;    fullNext = fullNext || busy || ui.Ambient(); // only the toolbar's bars can ride on a partial frame
+    bool ambient = ui.Ambient() || barsMoving;
+    fullNext = fullNext || busy || ui.Ambient(); // only the toolbar's bars can ride on a partial frame
     bool orbing = orbTopLive || orbBotLive; // hovered or open: the orb keeps drifting, ~20 fps when nothing else moves
     needsFrame = busy || ambient || orbing;
+    lastBusy = busy;
     bool wasBarsOnly = barsOnly;
     barsOnly = !busy && !ui.Ambient() && barsMoving; // nothing but the little bars: caches can still be handed back
     if (barsOnly && !wasBarsOnly) SetTimer(hwnd, kIdleTimer, kIdleMs, nullptr); // armed once: re-arming every frame pushed it back forever
-    UINT smooth = (UINT)(std::max)(1L, std::lround(hz / 60)); // the open player's wave and light read as smooth at 60, not every refresh of a fast screen
-    UINT busySync = (UINT)(std::max)(1L, std::lround(hz / kBusyFps));
+    constexpr double kNear = 0.05; // 59.94 counts as 60; rounded down, as 100 hz at every second refresh is only 50
+    UINT smooth = (UINT)(std::max)(1.0, hz / 60 + kNear); // the open player's wave and light read as smooth at 60, not every refresh of a fast screen
+    UINT busySync = (UINT)(std::max)(1.0, hz / kBusyFps + kNear);
     UINT orbSync = (UINT)(std::max)((long)ambientSync, std::lround(hz / kOrbFps));
-    if (needsFrame) Arm((busy ? (input.down ? 1u : busySync) : mediaOpen ? smooth : ambient ? ambientSync : orbSync) / hz); // a drag follows the mouse at the screen's own rate
+    if (needsFrame) Arm(busy ? (input.down ? 1u : busySync) : mediaOpen ? smooth : ambient ? ambientSync : orbSync); // a drag follows the mouse at the screen's own rate
     else SetTimer(hwnd, kIdleTimer, kIdleMs, nullptr);
     if (spectrum && now - spectrumAsked > 3) spectrum.reset(); // the player closed: capture stops
 }
@@ -2437,7 +2904,7 @@ void Bar::StartMark(D2D1_POINT_2F o, float size, int face, Color hi, Color lo) {
 
 void Bar::LoadIconPaths() {
     iconPaths.clear();
-    customBmps.clear();
+    customPics.clear();
     HKEY k = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HaloBar\\Icons", 0, KEY_READ, &k) != ERROR_SUCCESS) return;
     wchar_t name[512], path[MAX_PATH];
@@ -2452,7 +2919,19 @@ void Bar::LoadIconPaths() {
 ID2D1Bitmap* Bar::CustomIcon(const std::wstring& key, UINT px) { // the picture the user gave this app: an icon, a png, or another program's icon
     auto p = iconPaths.find(key);
     if (p == iconPaths.end() || !ctx || !gfx::Wic()) return nullptr;
-    if (auto b = customBmps.find(key); b != customBmps.end()) return b->second.Get();
+    CustomPic& pic = customPics[key];
+    if (pic.bad) return nullptr; // a file that won't load stays empty: the app's own icon shows
+    if (!pic.px) pic.asked = px, ReadCustom(key, px);
+    else if (px > pic.asked) pic.asked = px, After({.what = Do::Icon, .key = key, .button = (int)px}); // wanted larger: read after this frame, the one it has is stretched meanwhile
+    if (pic.px && !pic.bmp) ctx->CreateBitmapFromWicBitmap(pic.px.Get(), nullptr, &pic.bmp);
+    return pic.bmp.Get();
+}
+
+void Bar::ReadCustom(const std::wstring& key, UINT px) {
+    auto p = iconPaths.find(key);
+    if (p == iconPaths.end() || !gfx::Wic()) return; // taken back meanwhile
+    CustomPic& pic = customPics[key];
+    if (pic.px && pic.size >= px) return;
     ComPtr<IWICBitmapSource> src;
     std::wstring ext = p->second.size() > 4 ? p->second.substr(p->second.size() - 4) : L"";
     for (auto& ch : ext) ch = (wchar_t)towlower(ch);
@@ -2472,12 +2951,12 @@ ID2D1Bitmap* Bar::CustomIcon(const std::wstring& key, UINT px) { // the picture 
         if (ico) DestroyIcon(ico);
     }
     ComPtr<IWICFormatConverter> conv;
-    ComPtr<ID2D1Bitmap> bmp;
+    ComPtr<IWICBitmap> baked; // the converter is lazy: baked, the file is read now and never held open
     if (src && SUCCEEDED(gfx::Wic()->CreateFormatConverter(&conv)) &&
-        SUCCEEDED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeMedianCut)))
-        ctx->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp);
-    customBmps[key] = bmp; // a file that won't load stays empty: the app's own icon shows
-    return bmp.Get();
+        SUCCEEDED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeMedianCut)) &&
+        SUCCEEDED(gfx::Wic()->CreateBitmapFromSource(conv.Get(), WICBitmapCacheOnLoad, &baked)))
+        pic.px = baked, pic.size = px, pic.bmp.Reset();
+    pic.bad = !pic.px; // a larger read that fails keeps the one it has
 }
 
 void Bar::PickIcon(const std::wstring& key) {

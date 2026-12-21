@@ -1112,6 +1112,7 @@ struct LyricSrc::Impl {
         const std::wstring title = CleanTitle(a.title), artist = MainArtist(a.artist);
         const Match song(a.title, a.artist, a.seconds);
         Copies got[3];
+        bool reached[3] = {};
         auto run = [&](int k) {
             bool hit = false, inst = false;
             try {
@@ -1121,6 +1122,7 @@ struct LyricSrc::Impl {
             } catch (...) {
                 OutputDebugStringW(L"[sys] lyrics source failed\n");
             }
+            reached[k] = hit;
         };
         for (int k = 0; k < 3; ++k) {
             lanes[k].halt.store(stop.load());
@@ -1151,7 +1153,7 @@ struct LyricSrc::Impl {
             for (LyricLine& l : all[i]) Placeholder(l);
             copies.push_back(std::move(all[i]));
         }
-        copiesKey = a.key;
+        copiesKey = copies.empty() && !(reached[0] && reached[1] && reached[2]) ? std::wstring{} : a.key; // none, and a source didn't answer, offline say: the next ask gathers again
         std::lock_guard lock(mu);
         choices = std::move(offered);
         choicesKey = a.key;

@@ -52,6 +52,7 @@ const wchar_t* GlyphWord(int g) { // an icon button's name
     case glyph::VolumeOff: return L"Unmute";
     case glyph::Mic:
     case glyph::MicOff: return L"Microphone";
+    case glyph::Camera: return L"Camera";
     case glyph::Lock: return L"Lock";
     case glyph::Sleep: return L"Sleep";
     case glyph::Restart: return L"Restart";

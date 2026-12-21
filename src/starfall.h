@@ -125,7 +125,7 @@ inline void Cloud(Canvas& c, ID2D1Geometry* geo, const D2D1_RECT_F& r, float rad
     b->SetRadiusY(ry);
     b->SetOpacity(col.a);
     rt->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_ALIASED); // the brush is clear at the box edge: a hard scissor never shows
-    if (geo) rt->FillGeometry(geo, b);
+    if (geo) c.FillGeo(geo, b, true); // the panel's shape is kept frame to frame: its tessellation is cached
     else rt->FillRoundedRectangle({r, radius, radius}, b);
     rt->PopAxisAlignedClip();
 }
@@ -150,7 +150,7 @@ inline void Rim(Canvas& c, ID2D1Geometry* geo, const D2D1_RECT_F& r, float radiu
     b->SetStartPoint({r.left, edge ? r.top : r.bottom});
     b->SetEndPoint({r.left, edge ? r.bottom : r.top});
     b->SetOpacity(col.a);
-    if (geo) rt->DrawGeometry(geo, b, width);
+    if (geo) c.StrokeGeo(geo, b, width, nullptr, true); // widening the outline was the sky's dearest part: done once per shape
     else rt->DrawRoundedRectangle({Inset(r, width / 2, width / 2), (std::max)(0.0f, radius - width / 2), (std::max)(0.0f, radius - width / 2)}, b, width);
 }
 
@@ -172,7 +172,7 @@ inline void Sky(Canvas& c, const D2D1_RECT_F& r, float radius, const Theme& th, 
 
     // depth: a near-black indigo wash, a shade deeper away from the lit edge
     Color top = p.night.Alpha((edge ? 0.45f : 0.60f) * alpha), bot = p.night.Alpha((edge ? 0.60f : 0.45f) * alpha);
-    if (geo) c.FillGeoV(geo, r, top, bot);
+    if (geo) c.FillGeoV(geo, r, top, bot, true);
     else c.FillV(r, radius, top, bot);
 
     // one bloom, soft, off to one side; or an orb of light drifting slowly round the whole sky
@@ -188,7 +188,7 @@ inline void Sky(Canvas& c, const D2D1_RECT_F& r, float radius, const Theme& th, 
     float gh = (std::min)(h * (thin ? 0.5f : 0.3f), kEdgeGlow);
     D2D1_RECT_F band = edge ? D2D1_RECT_F{r.left, r.top, r.right, r.top + gh} : D2D1_RECT_F{r.left, r.bottom - gh, r.right, r.bottom};
     Color lit = p.edge.Alpha(kEdgeA * alpha), none = p.edge.Alpha(0);
-    if (geo) c.FillGeoV(geo, band, edge ? lit : none, edge ? none : lit);
+    if (geo) c.FillGeoV(geo, band, edge ? lit : none, edge ? none : lit, true);
     else c.FillV(band, radius, edge ? lit : none, edge ? none : lit);
 
     // dust: sparse, small, dim; a slow breath on a few, only on frames drawn anyway

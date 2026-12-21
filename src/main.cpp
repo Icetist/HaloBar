@@ -5,8 +5,10 @@
 #include <shlwapi.h>
 #include <wrl/client.h>
 
+#include <csignal>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,6 +136,32 @@ LONG WINAPI Crashed(EXCEPTION_POINTERS*) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+void Aborted(int) { Crashed(nullptr); } // an exception nobody caught on a worker ends in abort, which never asks the filter
+
+struct Backstop { // a restart keeps windows' taskbar hidden for the next dock, but not behind a worker stuck on a slow disk: past this the user gets it back
+    static constexpr int kWaitMs = 3000;
+    PTP_TIMER timer = CreateThreadpoolTimer([](PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) { taskbar::Give(); }, nullptr, nullptr);
+    Backstop() {
+        ULARGE_INTEGER due;
+        due.QuadPart = (ULONGLONG)(-(LONGLONG)kWaitMs * 10000); // negative: from now, in 100 ns steps
+        FILETIME at = {due.LowPart, due.HighPart};
+        if (timer) SetThreadpoolTimer(timer, &at, 0, 0);
+    }
+    ~Backstop() {
+        if (!timer) return;
+        SetThreadpoolTimer(timer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer, TRUE); // one under way ends first: the next dock takes the taskbar after it, never during
+        CloseThreadpoolTimer(timer);
+    }
+    Backstop(const Backstop&) = delete;
+    Backstop& operator=(const Backstop&) = delete;
+};
+
+void AwaitExplorer() { // left while explorer was restarting: its new taskbar would come up auto-hidden, as we had it
+    constexpr DWORD kWaitMs = 5000, kStepMs = 100;
+    for (DWORD t = 0; t < kWaitMs && !taskbar::ExplorerTray() && !GetSystemMetrics(SM_SHUTTINGDOWN); t += kStepMs) Sleep(kStepMs);
+}
+
 constexpr size_t kMaxDocks = 12; // four waits each, under windows' 64
 constexpr UINT kCensusWait = 0xF0000, kCensusQueued = 0xF0001, kCensusLoop = 0xF0002, kCensusFrameUs = 0xF0006; // census kinds past any message: a wait that fired, a queued message's id, every wake, frame microseconds
 
@@ -202,8 +230,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
     DWORD wait = args && wcsstr(args, kAfterCrash) ? kCrashWaitMs : args && wcsstr(args, kBootArg) ? 0 : kMutexWaitMs; // the second of the logon task and the startup entry just leaves, at once
     if (!mutex || WaitForSingleObject(mutex, wait) == WAIT_TIMEOUT) return 0; // wait for the old instance on restart, else bail
     sys::FinishUpdate(); // the exe an update replaced goes now that it isn't running
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1; // sta for wic and shell apis
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) { // sta for wic and shell apis
+        taskbar::Give(); // a restart may have left it hidden for us
+        return 1;
+    }
     SetUnhandledExceptionFilter(Crashed);
+    signal(SIGABRT, Aborted);
     prefs::MoveOldKey(); // before anything reads them, the crash marker included
 
     wcscpy_s(crashExe, exe); // the installed copy comes back after a crash, as after a restart
@@ -224,11 +256,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
             return code == 2 ? 0 : code;
         }
         std::vector<PinItem> pinned;
+        std::optional<Backstop> backstop;
         {
             Bar bar;
             std::vector<std::unique_ptr<Bar>> moons; // the other screens' docks, gone before the main one
+            std::vector<Bar*> all = {&bar};
             if (bar.Create(instance)) {
-                std::vector<Bar*> all = {&bar};
                 if (prefs::Load().screens) { // a dock on every screen, as a taskbar should be
                     for (HMONITOR m : Bar::Screens()) {
                         if (m == bar.Screen() || all.size() >= kMaxDocks) continue;
@@ -237,15 +270,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
                         if (b->Create(instance)) all.push_back(b.get()), moons.push_back(std::move(b));
                     }
                 }
-                gfx::GiveBack(); // trim startup memory
                 code = Run(all);
                 pinned = bar.PinList();
+                if (code == 2) bar.SaveForRestart(); // keep awake, the timer and a focus session go on in the next dock
+            }
+            for (Bar* b : all) b->HandBack(); // the docks let go of their strips and the tray before the taskbar comes back
+            if (code == 2) { // a restart keeps it: the next dock takes over a hidden taskbar, so windows' never flashes up in between
+                backstop.emplace();
+            } else {
+                for (Bar* b : all) ShowWindow(b->Hwnd(), SW_HIDE); // not left standing, frozen, beside windows' own
+                taskbar::Give(); // before the docks go: they wait for their workers, and a drive or a share can hold one up for long
             }
             moons.clear();
-        } // the bar lets go of its strip before the taskbar comes back
-        if (code != 2) taskbar::Give(); // a restart keeps it: the next dock takes over a hidden taskbar, so windows' never flashes up in between
+        }
+        backstop.reset();
+        if (code != 2) AwaitExplorer(), taskbar::Give(); // nothing left to do, unless explorer wasn't there a moment ago
         if (code != 2 && pins::Dirty()) pins::ReloadExplorer(pinned); // pins changed here: the windows taskbar starts again with the same ones
         gfx::Shutdown();
+    } else {
+        taskbar::Give(); // no drawing at all, so no dock: a restart may have left it hidden
     }
     CoUninitialize();
     ReleaseMutex(mutex);

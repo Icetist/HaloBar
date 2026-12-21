@@ -160,6 +160,15 @@ void PaintDock(Sketch& s, int kind) {
         s.Words(L"Afterglow", {d.left, d.bottom + 6, d.right, d.bottom + 22}, 10, t.text.Alpha(0.4f), Align::Center);
         break;
     }
+    case kPlayerLyrics: { // the song on the left, its lines beside it
+        D2D1_RECT_F p = {in.left + 4, in.top + 8, in.right - 4, in.bottom - 8};
+        c.Fill(p, 14, kNight);
+        s.Cover({p.left + 12, s.cy() - 20, p.left + 52, s.cy() + 20});
+        s.Line(p.left + 76, p.top + 14, 70, kInk.Alpha(0.25f));
+        s.Words(L"every word, in time", {p.left + 76, s.cy() - 10, p.right - 8, s.cy() + 10}, 11.5f, kInk, Align::Left, Weight::Semi);
+        s.Line(p.left + 76, p.bottom - 20, 90, kInk.Alpha(0.25f));
+        break;
+    }
     default:
         break;
     }
@@ -278,7 +287,7 @@ int ForId(const char* id) {
     static const struct { const char* id; int kind; } kMap[] = { // the settings card and the clipboard's own options share a picture
         {"set.appstheme", kAppsTheme}, {"set.winkeys", kWinKeys}, {"set.adaptive", kAdaptive}, {"set.trayapps", kTrayApps}, {"set.hoverplay", kHoverPlay},
         {"set.artbg", kArtBg}, {"set.launch", kLauncher}, {"set.pills", kPills}, {"set.date", kDate}, {"set.24h", k24h}, {"gal.split", kSplit},
-        {"gal.song", kSong}, {"set.docklyrics", kDockLyrics}, {"set.clipclean", kClipClean}, {"clip.o.clean", kClipClean}, {"set.clipwipe", kClipWipe}, {"clip.o.wipe", kClipWipe},
+        {"gal.song", kSong}, {"set.docklyrics", kDockLyrics}, {"set.playerlyrics", kPlayerLyrics}, {"set.clipclean", kClipClean}, {"clip.o.clean", kClipClean}, {"set.clipwipe", kClipWipe}, {"clip.o.wipe", kClipWipe},
         {"set.cliptitles", kClipTitles}, {"clip.o.titles", kClipTitles}, {"clip.o.pause", kClipPause}, {"clip.o.pass", kClipPass},
         {"clip.o.adult", kClipAdult}, {"clip.o.paste", kClipPaste}, {"clip.o.plain", kClipPlain}, {"set.a11y.follow", kA11yFollow},
         {"set.a11y.keys", kA11yKeys}, {"set.a11y.reader", kA11yReader}, {"set.tour.next", kTourNext},

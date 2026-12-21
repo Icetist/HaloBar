@@ -76,11 +76,16 @@ bool Bar::StepSprings(float dt) {
 
 namespace {
 constexpr float kSideGap = 10; // between a side dock and the panel beside it
+constexpr float kOverGap = 10; // and between a bottom dock and the panel over it
+constexpr float kBodyReach = 4; // how far the dock's own pass reaches toward the panel: room for a focus ring, well short of the gap
+constexpr float kBodyRoom = 24; // and everywhere else: its shadow
+constexpr float kWordsRate = 11; // the player widening for its lyrics
+constexpr float kShadeEps = 0.004f; // one step of an 8 bit color: nobody sees the rest
 }
 
 bool Bar::Layout(float dt) {
     // the dock hides while a window overlaps it; the toolbar always stays
-    float hideTo = AutoHide() && covered && !peek && !(AnyOpen() && !cardDown) && !card.Shown() && tourStep < 0 && !Inside(wegHit, input.mouse) ? 1.0f : 0.0f; // the tour keeps it up
+    float hideTo = WantsTucked() ? 1.0f : 0.0f;
     bool sinking = anim::Approach(sink, hideTo, hideTo > 0 ? 7.0f : 12.0f, dt); // slips away gently, comes back quick
     // the top bar: off, or slipping up while a window reaches under it, back when the mouse touches the top edge
     float topTo = TopAuto() && topCovered && !topPeek && !(AnyOpen() && cardDown) && !Inside(capL, input.mouse) && !Inside(capR, input.mouse) ? 1.0f : 0.0f;
@@ -90,6 +95,7 @@ bool Bar::Layout(float dt) {
     barR = TopOn() ? D2D1_RECT_F{0, -lift, W, kBarH - lift} : D2D1_RECT_F{};
     sinking = anim::Approach(shadeTopNow, shadeTop, 5, dt) || sinking; // the glass smokes and clears gently
     sinking = anim::Approach(shadeBotNow, shadeBot, 5, dt) || sinking;
+    bool shading = anim::Approach(glassShade, glassTo, 9, dt, kShadeEps); // what's behind a panel is read as it opens, the answer comes a moment in; only panels wear it, the dock holds still
 
     bool showMedia = cfg.song && hasTrack && !track.title.empty();
     if (showMedia && (track.title != mediaMeasured || track.artist != mediaMeasuredBy)) { // sized to the song, measured once per song; compared in place, no string built each frame
@@ -133,7 +139,8 @@ bool Bar::Layout(float dt) {
     rowContent = ends + appsW;
     float want = wideRow ? W - 2 * margin : ownLen > 0 ? ownLen : rowContent; // to one side: the dock runs the screen's width, its two groups at the ends
     if (rowW <= 0 || studioGrip == kGripStart || studioGrip == kGripEnd) rowW = want; // first frame: no ease in from nothing; an end being dragged follows the mouse
-    moving = anim::Approach(rowW, want, 14, dt) || moving;
+    moving = anim::Approach(rowW, want, 14, dt, kPosEps) || moving;
+    dockEasing = moving; // from here on only the panel moves
     float floorY = winH - margin + sink * (kWegH + margin + 4); // tucked: the whole dock below the screen's edge
     rowTop = floorY - kWegH;
     wegR = {W / 2 - rowW / 2, rowTop, W / 2 + rowW / 2, floorY};
@@ -157,8 +164,10 @@ bool Bar::Layout(float dt) {
     float qs = anim::Clamp01(qsSpring.value / QuickRise()), cal = anim::Clamp01(calSpring.value / CalRise()), ln = anim::Clamp01(launchSpring.value / LaunchRise());
     float wgRise = WidgetRise(), wg = wgRise > 0 ? anim::Clamp01(wgSpring.value / wgRise) : 0; // edit mode's gallery lives in the editor over the wallpaper: no rise
     float gridW = (std::clamp)(TrayCount(), 1, kTrayCols) * kTrayCell + 40; // the tray grid, with its margins
+    bool widening = mediaOpen && anim::Approach(lyrWide, lyrShow ? 1.0f : 0.0f, kWordsRate, dt); // closing, it keeps the width it had
+    moving = widening || moving;
     float wide = 0, openK = 0;
-    for (auto [to, k] : {std::pair{kMediaW, open}, std::pair{kPeekW, pk}, std::pair{gridW, tr}, std::pair{(std::min)(kSetW, W - 24), set}, std::pair{kSheetW, sheet},
+    for (auto [to, k] : {std::pair{MediaW(), open}, std::pair{kPeekW, pk}, std::pair{gridW, tr}, std::pair{(std::min)(kSetW, W - 24), set}, std::pair{kSheetW, sheet},
                          std::pair{kQsW, qs}, std::pair{kCalW, cal}, std::pair{kLaunchW, ln}, std::pair{WidgetPanelW(), wg}})
         if (k > 0.001f) wide = (std::max)(wide, to * (0.25f + 0.75f * k)), openK = (std::max)(openK, k); // grows out of its icon: narrow at first, full width once up
     float grown = Grown();
@@ -168,25 +177,48 @@ bool Bar::Layout(float dt) {
     float half = side ? grown / 2 : wide / 2, span = side ? winH : W;
     float cx = (std::clamp)(anchorX, half + 8, (std::max)(half + 8, span - half - 8)); // kept on screen
     float cardWant = anchorX + (cx - anchorX) * openK; // centered on the icon while it's small, sliding to where it fits as it opens
-    if (grown < 0.5f || cardX == 0) cardX = cardWant; // nothing showing: it starts on the icon
-    else moving = anim::Approach(cardX, cardWant, 22, dt) || moving; // moved to another module while open: it glides there
-    cardOff = {cardX - W / 2, cardDown ? kCardTop - pill.top : -10.0f};
+    if (grown < 0.5f || cardX == 0) cardX = cardWant, cardMoving = false; // nothing showing: it starts on the icon
+    else cardMoving = anim::Approach(cardX, cardWant, 22, dt, kPosEps), moving = cardMoving || moving; // moved to another module while open: it glides there
+    cardMoving = cardMoving || widening;
+    cardOff = {cardX - W / 2, cardDown ? kCardTop - pill.top : -kOverGap};
     if (side && pill.right > pill.left) cardOff = {cfg.edge == 1 ? wegR.right + kSideGap - pill.left : wegR.left - kSideGap - pill.right, cardX - grown / 2 - pill.top}; // next to the column, toward the screen's middle
-    return moving;
+    return moving || shading;
+}
+
+D2D1_RECT_F Bar::DockBody() const {
+    D2D1_RECT_F r = Inset(wegR, -kBodyRoom, -kBodyRoom);
+    if (!Vert()) r.top = wegR.top - kBodyReach;
+    else if (cfg.edge == 1) r.right = wegR.right + kBodyReach;
+    else r.left = wegR.left - kBodyReach;
+    return r;
+}
+
+D2D1_RECT_F Bar::CardRest() const { // Layout's own sums, with the springs at their targets and the dock fully out
+    float rise = 0, wide = 0;
+    float gridW = (std::clamp)(TrayCount(), 1, kTrayCols) * kTrayCell + 40;
+    for (auto [s, w] : {std::pair{&mediaSpring, MediaRestW()}, std::pair{&peekSpring, kPeekW}, std::pair{&traySpring, gridW}, std::pair{&setSpring, (std::min)(kSetW, W - 24)}, std::pair{&sheetSpring, kSheetW},
+                        std::pair{&qsSpring, kQsW}, std::pair{&calSpring, kCalW}, std::pair{&launchSpring, kLaunchW}, std::pair{&wgSpring, WidgetPanelW()}})
+        if (s->target > 0) rise += s->target, wide = (std::max)(wide, w);
+    if (rise <= 0) return {}; // closing, or nothing open
+    bool side = Vert() && !cardDown;
+    float half = side ? rise / 2 : wide / 2, span = side ? winH : W, off = Margin() + kWegH; // off: the dock's far side, from its screen edge
+    float mid = (std::clamp)(anchorX, half + 8, (std::max)(half + 8, span - half - 8));
+    if (side) return Rect(cfg.edge == 1 ? off + kSideGap : W - off - kSideGap - wide, mid - rise / 2, wide, rise);
+    return Rect(mid - wide / 2, cardDown ? kCardTop : winH - off - kOverGap - rise, wide, rise);
 }
 
 void Bar::PaintShape(ID2D1Geometry* shape, const Theme& t) { // a panel: island's material, its gloss and rim
     if (!shape) return;
     Canvas& c = *canvas;
-    c.FillGeometry(shape, Body(t)); // the dock's opacity, so a panel reads as part of it
+    c.FillGeometry(shape, Body(t), true); // the dock's opacity, so a panel reads as part of it. kept: an outline at rest is tessellated once
     if (t.stars) starfall::Sky(c, pill, 0, t, skyT, Body(t).a, 1, shape, 1, skyDrift); // island's starfall: its orb drifts while the dropdown is open
     else if (D2D1_RECT_F all{}; t.chrome && SUCCEEDED(shape->GetBounds(nullptr, &all)))
         chrome::Metal(c, all, 0, skyDrift ? skyT : 0, Body(t).a, shape); // chrome: the metal flows while the dropdown is open; over the whole shape, so its brush covers every pixel
     if (!t.glass) return;
-    if (glassShade > 0.01f) c.FillGeometry(shape, Tint(glassShade));
+    if (glassShade > 0.01f) c.FillGeometry(shape, Tint(glassShade), true);
     D2D1_RECT_F o = pill; // island's glass: gloss from the top, a bright rim
-    c.FillGeoV(shape, {o.left, o.top, o.right, o.top + (std::min)(Height(o), 90.0f)}, t.sheen, t.sheen.Alpha(0));
-    c.StrokeGeo(shape, Color{1, 1, 1, 0.26f}, 1.2f);
+    c.FillGeoV(shape, {o.left, o.top, o.right, o.top + (std::min)(Height(o), 90.0f)}, t.sheen, t.sheen.Alpha(0), true);
+    c.StrokeGeo(shape, Color{1, 1, 1, 0.26f}, 1.2f, true);
 }
 
 ComPtr<ID2D1Geometry> Bar::Shape() const { // the open dropdown's outline, in its own layout
@@ -411,6 +443,36 @@ void Bar::DrawCalling(const Theme& t, ID2D1Geometry* shape) {
 }
 
 void Bar::SyncGhosts() { // read when the tray opens and once after start: never on a timer
+    if (ghostLoading) return;
+    ghostLoading = true;
+    std::vector<DWORD> owners; // apps that did give us their icon
+    if (tray)
+        for (const auto& it : tray->Items()) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(it.owner, &pid);
+            if (pid) owners.push_back(pid);
+        }
+    HWND to = hwnd;
+    std::thread([to, owners = std::move(owners)] { // opens every process and walks windows' icon list: too slow for the ui thread, the old list shows meanwhile
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED); // the snapshots are decoded here
+        auto* got = new std::vector<Ghost>(ReadGhosts(owners));
+        if (!PostMessageW(to, WM_APP_GHOSTS, 0, (LPARAM)got)) delete got; // the bar went away meanwhile
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+}
+
+void Bar::OnGhosts(LPARAM lp) {
+    ghostLoading = false;
+    auto* got = reinterpret_cast<std::vector<Ghost>*>(lp);
+    if (!got) return;
+    bool changed = got->size() != ghosts.size();
+    ghosts = std::move(*got);
+    delete got;
+    if (changed && trayOpen && TrayCount() == 0) SetTrayOpen(false); // the last icon went
+    if (changed || trayOpen) Redraw(); // the same number may still be other apps
+}
+
+std::vector<Bar::Ghost> Bar::ReadGhosts(const std::vector<DWORD>& owners) { // on a worker: touches nothing of the bar's
     std::vector<Ghost> keep;
     std::unordered_set<std::wstring> running, owned;
     DWORD pids[1024], got = 0; // plenty for a desktop; extras are just not seen
@@ -422,16 +484,12 @@ void Bar::SyncGhosts() { // read when the tray opens and once after start: never
                 if (QueryFullProcessImageNameW(p, 0, path, &n)) running.insert(Lower(path));
                 CloseHandle(p);
             }
-    if (tray)
-        for (const auto& it : tray->Items()) { // apps that did give us their icon
-            DWORD pid = 0;
-            GetWindowThreadProcessId(it.owner, &pid);
-            if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-                wchar_t path[MAX_PATH];
-                DWORD n = MAX_PATH;
-                if (QueryFullProcessImageNameW(p, 0, path, &n)) owned.insert(Lower(path));
-                CloseHandle(p);
-            }
+    for (DWORD pid : owners)
+        if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            wchar_t path[MAX_PATH];
+            DWORD n = MAX_PATH;
+            if (QueryFullProcessImageNameW(p, 0, path, &n)) owned.insert(Lower(path));
+            CloseHandle(p);
         }
     HKEY root = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) == ERROR_SUCCESS) {
@@ -467,37 +525,5 @@ void Bar::SyncGhosts() { // read when the tray opens and once after start: never
         }
         RegCloseKey(root);
     }
-    bool changed = keep.size() != ghosts.size();
-    ghosts = std::move(keep);
-    if (changed) Redraw();
-}
-
-void Bar::DrawPeek(const Theme& t, ID2D1Geometry* shape) {
-    float h = PeekH();
-    if (h < 1 || !shape || pill.right <= pill.left) return;
-    Canvas& c = ui.C();
-    ID2D1RenderTarget* rt = c.Target();
-    float a = anim::Clamp01((h - 16) / (kPeekRise - 16));
-    D2D1_RECT_F pr = Rect(pill.left, pill.top + CallH(), Width(pill), h); // under a call strip, if both are up
-    Ui::Hit hit = ui.Button(Ui::Id("peek"), pr);
-    if (hit.hover) SetTimer(hwnd, kPillTimer, kPillMs, nullptr); // read at leisure: it stays while the mouse rests on it
-    if (a <= 0.01f) return;
-    rt->PushLayer(D2D1::LayerParameters(pill, shape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr);
-    float cy = pr.top + kPeekRise / 2 + 3, x0 = W / 2 - kPeekW / 2 + 26;
-    c.Dot({x0 + 13, cy}, 15, t.accent.Alpha(0.22f));
-    c.Icon(glyph::Bell, {x0 + 13, cy}, 17, t.accentHi, true);
-    float x = x0 + 36, w = W / 2 + kPeekW / 2 - 30 - x;
-    std::wstring head = pillNote.app.empty() ? pillNote.title : pillNote.app + L"  \u00b7  " + pillNote.title; // "App  \u00b7  Title", as island's pill
-    c.Text(head, Rect(x, cy - 17, w, 18), Weight::Medium, 13, t.text);
-    std::wstring body = pillNote.body.substr(0, pillNote.body.find(L'\n'));
-    c.Text(body.empty() ? std::wstring(L"Tap to open") : body, Rect(x, cy + 1, w, 15), Weight::Light, 11, t.textDim);
-    rt->PopLayer();
-    if (hit.clicked) { // open what it's about
-        pillUp = false;
-        KillTimer(hwnd, kPillTimer);
-        sys::OpenNotifApp(pillNote);
-        notifGone.insert(pillNote.id); // seen: not offered again
-    } else if (ui.RClick(pr)) {
-        pillUp = false; // right click: away with it
-    }
+    return keep;
 }

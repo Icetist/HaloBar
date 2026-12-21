@@ -1,3 +1,8 @@
+#include <winsock2.h>
+#include <ws2ipdef.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+
 #include "sys.h"
 
 #include <bcrypt.h>
@@ -10,8 +15,19 @@
 #include "version.h"
 
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "iphlpapi.lib")
 
 namespace sys {
+
+bool Online() { // a way out to the internet at all: a route table lookup, nothing sent
+    constexpr ULONG kProbe = 0x08080808; // 8.8.8.8, the same bytes either way round
+    SOCKADDR_INET dest{}, source{};
+    dest.Ipv4.sin_family = AF_INET;
+    dest.Ipv4.sin_addr.S_un.S_addr = kProbe;
+    MIB_IPFORWARD_ROW2 route{};
+    return GetBestRoute2(nullptr, 0, nullptr, &dest, 0, &route, &source) == NO_ERROR;
+}
+
 namespace {
 
 constexpr wchar_t kLatest[] = L"https://api.github.com/repos/Icetist/HaloBar/releases/latest"; // public api, no token needed; only when the page below fails
@@ -179,13 +195,15 @@ struct Updater::Impl {
         return t;
     }
 
+    static Updater::Result Missed() { return Online() ? Updater::kFailed : Updater::kOffline; } // github out of reach, or no network at all: the next scheduled check retries
+
     Updater::Result Fetch(HWND notify, UINT msg) {
         std::string t = PageTag(), url, hashUrl, body;
         if (!t.empty()) {
             url = kTrusted + t + kAsset;
             hashUrl = kTrusted + t + kHashAsset;
         } else { // the page didn't answer: the api, as before
-            if (!Get(kLatest, body, 256 * 1024)) return Updater::kFailed; // still offline, next scheduled check retries
+            if (!Get(kLatest, body, 256 * 1024)) return Missed();
             size_t k = body.find("\"tag_name\"");
             t = k == std::string::npos ? "" : JsonStr(body, k);
             if (t.empty()) return Updater::kFailed;
@@ -198,15 +216,15 @@ struct Updater::Impl {
         tag = Widen(t); // the menu can say what it's fetching
         if (manual.load() && IsWindow(notify)) PostMessageW(notify, msg, Updater::kDownloading, 0);
         std::string sum;
-        if (!Get(Widen(hashUrl).c_str(), sum, kMaxHashFile)) return Updater::kFailed;
+        if (!Get(Widen(hashUrl).c_str(), sum, kMaxHashFile)) return Missed();
         const std::string want = ParseHash(sum);
-        if (want.empty()) return Updater::kFailed;
+        if (want.empty()) return Updater::kUnverified;
         std::string exe;
-        if (!Get(Widen(url).c_str(), exe, kMaxExe) || exe.size() < kMinExe || exe[0] != 'M' || exe[1] != 'Z')
-            return Updater::kFailed; // must look like a windows exe
+        if (!Get(Widen(url).c_str(), exe, kMaxExe)) return Missed();
+        if (exe.size() < kMinExe || exe[0] != 'M' || exe[1] != 'Z') return Updater::kUnverified; // must look like a windows exe
         if (Sha256Hex(exe) != want) { // corrupted or tampered download: not marked done, so the next check retries
             OutputDebugStringW(L"[sys] update rejected: sha-256 mismatch\n");
-            return Updater::kFailed;
+            return Updater::kUnverified;
         }
         MarkDone(Widen(t)); // once only, even if the swap fails
         return Swap(exe) ? Updater::kInstalled : Updater::kFailed;

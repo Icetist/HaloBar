@@ -10,6 +10,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 
 #include "overflow.h"
@@ -28,6 +32,7 @@ Tasks* live = nullptr; // win event hooks call a plain function: this is who the
 // what CTaskbarList in every app posts to the window named by the tray's TaskbandHWND property
 constexpr UINT kTbProgress = WM_USER + 64, kTbState = WM_USER + 65, kTbOverlay = WM_USER + 79;
 constexpr float kTbScale = 65534.0f; // progress arrives scaled to this
+constexpr wchar_t kAppsFolder[] = L"shell:AppsFolder\\"; // the start menu's own folder, where an app id is a file name
 constexpr float kTbStep = 0.004f; // a quarter of a percent: finer than the ring can draw
 
 std::wstring Title(HWND h) {
@@ -120,13 +125,55 @@ std::wstring ShellName(const std::wstring& aumid) { // a store or packaged app's
     ComPtr<IShellItem> item;
     PWSTR name = nullptr;
     std::wstring out;
-    if (SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + aumid).c_str(), nullptr, IID_PPV_ARGS(&item))) && // the start menu's own entry
+    if (SUCCEEDED(SHCreateItemFromParsingName((kAppsFolder + aumid).c_str(), nullptr, IID_PPV_ARGS(&item))) && // the start menu's own entry
         SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)))
         out = name;
     CoTaskMemFree(name); // null is fine when the lookup failed
     return out;
 }
 
+std::wstring ReadName(const std::wstring& aumid, const std::wstring& exe) { // slow the first time: the shell or a version read from disk
+    std::wstring name = !aumid.empty() ? ShellName(aumid) : L"";
+    if (name.empty() && !exe.empty()) name = FileName(exe);
+    return name;
+}
+
+}
+
+struct Tasks::Namer {
+    struct Job {
+        std::wstring key, aumid, exe;
+    };
+    struct Name {
+        std::wstring key, text;
+    };
+    std::mutex lock;
+    std::condition_variable wake;
+    std::deque<Job> jobs;
+    std::vector<Name> done; // read, waiting for TakeNames
+    bool stopping = false;
+};
+
+void Tasks::ReadNames(std::shared_ptr<Namer> q, HWND to, UINT id) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); // shell items want an sta
+    for (;;) {
+        Namer::Job j;
+        {
+            std::unique_lock<std::mutex> g(q->lock);
+            q->wake.wait(g, [&] { return q->stopping || !q->jobs.empty(); });
+            if (q->stopping) break;
+            j = std::move(q->jobs.front());
+            q->jobs.pop_front();
+        }
+        std::wstring text = ReadName(j.aumid, j.exe);
+        {
+            std::lock_guard<std::mutex> g(q->lock);
+            if (q->stopping) break; // the bar went meanwhile: nobody to tell
+            q->done.push_back({std::move(j.key), std::move(text)});
+        }
+        PostMessageW(to, id, kNamed, 0); // the first to arrive takes all that's done by then
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
 }
 
 Tasks::Tasks(HWND n, UINT m) : notify(n), msg(m) {
@@ -140,6 +187,8 @@ Tasks::Tasks(HWND n, UINT m) : notify(n), msg(m) {
     HookRest();
     fore = GetForegroundWindow();
     pinList = pins::Load(); // explorer's own pins, read from its registry lists
+    namer = std::make_shared<Namer>();
+    std::thread(ReadNames, namer, notify, msg).detach(); // never joined: a shell stuck on one name can't hold up the exit
 }
 
 void Tasks::HookRest() {
@@ -163,6 +212,11 @@ void Tasks::Pause(bool on) {
 }
 
 Tasks::~Tasks() {
+    {
+        std::lock_guard<std::mutex> g(namer->lock);
+        namer->stopping = true;
+    }
+    namer->wake.notify_one();
     for (auto& [h, b] : badges)
         if (b.overlay) DestroyIcon(b.overlay); // our copies, made in OnTaskband
     for (void* h : hooks) UnhookWinEvent(static_cast<HWINEVENTHOOK>(h));
@@ -317,12 +371,37 @@ void Tasks::Describe(HWND h, TaskApp& a) {
     if (a.key.empty()) a.key = Lower(!a.aumid.empty() ? a.aumid : !a.exe.empty() ? a.exe : L"pid:" + std::to_wstring(pid)); // elevated apps hide their path: one group per process
     auto n = names.find(a.key); // a name is looked up once per app, not per window
     if (n == names.end()) {
-        std::wstring name = !a.aumid.empty() ? ShellName(a.aumid) : L"";
-        if (name.empty() && !a.exe.empty()) name = FileName(a.exe);
-        if (name.empty()) name = Title(h); // last resort: what the window calls itself
-        n = names.emplace(a.key, std::move(name)).first;
+        n = names.emplace(a.key, Title(h)).first; // what the window calls itself, until the app's own name is read, and for good if it has none
+        if (!a.aumid.empty() || !a.exe.empty()) {
+            naming.insert(a.key);
+            {
+                std::lock_guard<std::mutex> g(namer->lock);
+                namer->jobs.push_back({a.key, a.aumid, a.exe});
+            }
+            namer->wake.notify_one();
+        }
     }
     a.name = n->second;
+}
+
+void Tasks::TakeNames() {
+    std::vector<Namer::Name> got;
+    {
+        std::lock_guard<std::mutex> g(namer->lock);
+        got.swap(namer->done);
+    }
+    bool changed = false;
+    for (const auto& n : got) {
+        naming.erase(n.key);
+        if (n.text.empty()) continue; // nothing found: the title stays
+        names[n.key] = n.text;
+        auto a = std::find_if(apps.begin(), apps.end(), [&](const TaskApp& x) { return x.key == n.key; });
+        if (a == apps.end() || a->name == n.text) continue; // closed meanwhile, or already called that
+        if (std::any_of(pinList.begin(), pinList.end(), [&](const PinItem& p) { return p.key == n.key && !p.name.empty(); })) continue; // a pin goes by its shortcut's name
+        a->name = n.text;
+        changed = true;
+    }
+    if (changed) Ping(kChanged);
 }
 
 void Tasks::Rescan() {
@@ -428,8 +507,10 @@ void Tasks::SavePins() {
 bool Tasks::Pin(int i, int at) {
     if (i < 0 || i >= (int)apps.size() || apps[i].pinned) return false;
     const TaskApp& a = apps[i];
+    std::wstring name = naming.count(a.key) ? ReadName(a.aumid, a.exe) : a.name; // pinned before its name came: read it now, the shortcut keeps it for good
+    if (name.empty()) name = a.name;
     PinItem p;
-    if (!pins::Make(a.key, a.aumid, a.exe, a.name, p)) return false; // nothing to start it from, e.g. an elevated app with a hidden path
+    if (!pins::Make(a.key, a.aumid, a.exe, name, p)) return false; // nothing to start it from, e.g. an elevated app with a hidden path
     p.key = a.key; // the running windows' own key, so they stay together under it
     int n = (int)pinList.size();
     pinList.insert(pinList.begin() + (at < 0 || at > n ? n : at), std::move(p)); // no place given: after the last pin
@@ -576,15 +657,31 @@ bool Tasks::OpenWith(int i, const std::vector<std::wstring>& files) {
 void Tasks::Launch(int i, bool admin) {
     if (i < 0 || i >= (int)apps.size()) return;
     const TaskApp& a = apps[i];
-    const wchar_t* verb = admin ? L"runas" : nullptr; // windows asks for consent itself
-    if (!a.pidl.empty()) { // pinned: exactly what the windows taskbar would start
-        SHELLEXECUTEINFOW ex = {sizeof(ex)};
-        ex.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_ASYNCOK;
-        ex.lpIDList = (void*)a.pidl.data();
-        ex.lpVerb = verb;
-        ex.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&ex)) return;
-    }
-    std::wstring target = !a.aumid.empty() ? L"shell:AppsFolder\\" + a.aumid : a.exe;
-    if (!target.empty()) ShellExecuteW(nullptr, admin && a.aumid.empty() ? L"runas" : L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    Open(a.pidl, !a.aumid.empty() ? kAppsFolder + a.aumid : a.exe, admin); // pinned: exactly what the windows taskbar would start
+}
+
+void Tasks::Open(std::vector<BYTE> pidl, std::wstring target, bool admin) {
+    if (pidl.empty() && target.empty()) return;
+    AllowSetForegroundWindow(ASFW_ANY); // here, while the click is still ours: the new app may come to the front
+    std::thread([pidl = std::move(pidl), target = std::move(target), admin] {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); // the shell wants an sta
+        bool done = false;
+        if (!pidl.empty()) {
+            SHELLEXECUTEINFOW ex = {sizeof(ex)};
+            ex.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC; // the thread ends right after: the launch is finished here
+            ex.lpIDList = (void*)pidl.data();
+            ex.lpVerb = admin ? L"runas" : nullptr; // windows asks for consent itself
+            ex.nShow = SW_SHOWNORMAL;
+            done = ShellExecuteExW(&ex) || GetLastError() == ERROR_CANCELLED; // consent declined is an answer: not asked again below
+        }
+        if (!done && !target.empty()) {
+            SHELLEXECUTEINFOW ex = {sizeof(ex)};
+            ex.fMask = SEE_MASK_NOASYNC; // with the shell's own error box: the last try says why nothing started
+            ex.lpFile = target.c_str();
+            ex.lpVerb = admin && target.rfind(kAppsFolder, 0) != 0 ? L"runas" : L"open"; // a store app can't be elevated
+            ex.nShow = SW_SHOWNORMAL;
+            ShellExecuteExW(&ex);
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach(); // nothing waits for the app
 }

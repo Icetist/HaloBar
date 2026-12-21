@@ -17,6 +17,7 @@ struct Status { // what the row's little status cluster shows
 };
 
 Status ReadStatus(); // a few cheap calls, fine on a slow timer
+void ReadPower(Status& s); // the battery's share alone: one call that never waits
 void CloseStatus(); // lets go of the wlan handle
 
 }

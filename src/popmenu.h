@@ -42,6 +42,9 @@ struct Place { // where the menu goes, in screen pixels, as TrackPopupMenuEx's f
     V v = Auto;
 };
 
+extern bool (*next)(MSG*); // how the menu's loop waits for a message: the docks draw meanwhile. false when quitting
+
+bool Up(); // a menu is open: another would only close it, and not open itself
 UINT Pick(HWND owner, const std::vector<Item>& items, const Place& place, const Theme& t, float scale, const Head* head = nullptr); // 0 when dismissed
 
 }

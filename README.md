@@ -167,6 +167,7 @@ Yes. HaloBar puts a dock on every screen, as Windows does. In settings, **Screen
 ## 🙏 Credits
 
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) by the Outfit Project Authors, licensed under the [SIL Open Font License 1.1](./LICENSES/Outfit-OFL.txt).
+- [Nunito](https://github.com/googlefonts/nunito) by the Nunito Project Authors, licensed under the [SIL Open Font License 1.1](./LICENSES/Nunito-OFL.txt).
 - [Material Symbols](https://github.com/google/material-design-icons) by Google, licensed under the [Apache License 2.0](./LICENSES/MaterialSymbols-Apache-2.0.txt).
 - Weather from [Open-Meteo](https://open-meteo.com).
 

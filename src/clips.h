@@ -40,10 +40,19 @@ struct Item {
     std::wstring memo; // the user's own note on it: searched, and it's never cleared while set
     uint32_t times = 1; // copied this often
     bool Kept() const { return pinned || !memo.empty(); } // clears and limits pass it by
-    // made only while it's on screen, dropped as the panel closes
+    // made only while it's on screen, dropped as it scrolls well away or the panel closes. px goes once bmp is made: one copy at a time
     ComPtr<IWICBitmapSource> px;
     ComPtr<ID2D1Bitmap> bmp;
-    bool pxTried = false;
+    bool pxTried = false; // asked for: a miss isn't asked again every frame
+};
+
+enum Want : uint8_t { kWantThumb, kWantWhole, kWantText }; // a row's small picture; the peek's big one; a long item's whole text
+
+struct View { // a preview, read on the worker and posted back
+    uint64_t id = 0, gen = 0; // the item, and Store::viewGen as it was asked for
+    Want want = kWantThumb;
+    ComPtr<IWICBitmapSource> px; // null: its files are still being written, or gone
+    std::wstring text;
 };
 
 struct Options {
@@ -88,7 +97,10 @@ public:
     size_t Drop(const std::vector<uint64_t>& ids); // these go, unless pinned or noted
     void SetMemo(size_t i, std::wstring memo);
     std::string Opened(const Item& it, const wchar_t* ext, size_t most) const; // one of its files, opened
-    ComPtr<IWICBitmapSource> Picture(const Item& it, bool thumb, UINT maxPx) const; // its picture, decoded
+    // a preview read, opened and decoded on a worker, which posts msg (lparam: a new View) to to. most: pixels on its longer side, or a text's chars;
+    // icon: the size of a file's icon when it has no picture. false: too many are waiting, ask again when one lands
+    bool AskView(const Item& it, Want want, UINT most, UINT icon, HWND to, UINT msg) const;
+    uint64_t viewGen = 0; // bumped as the previews are dropped: one that lands later is stale
     bool Export(const Item& it, std::wstring& path) const; // a picture saved as a png in downloads
     void Unload(); // the widget left the dock: memory back, the files stay
     std::wstring Full(const Item& it) const; // the whole text, from its file when it's long

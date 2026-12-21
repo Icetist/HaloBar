@@ -24,7 +24,10 @@ public:
         return it == map.end() ? nullptr : it->second.px.Get();
     }
     void Drop(); // the device is going: gpu copies go, pixels stay
-    void Keep(const std::vector<TaskApp>& apps); // forget apps that have closed, look again for ones that had no icon yet
+    void Keep(const std::vector<TaskApp>& apps); // forget apps that have closed, look again for ones that had no icon yet, and for a pin that was just started: an update may have changed it
+    void Again(); // windows went light or dark: every icon is looked up again, the old ones stay up meanwhile
+    static constexpr UINT kShellPx = 48; // the shell's large icon: one pixel more and it hands back, and keeps, its 256 px one
+    static ComPtr<IWICBitmapSource> Fit(IWICBitmapSource* src, UINT px); // exactly px square, its own copy; null in, null out. any thread with com
 
 private:
     struct Ent {
@@ -32,7 +35,9 @@ private:
         ComPtr<ID2D1Bitmap> bmp;
         bool tried = false; // looked once, nothing there: don't ask the shell every frame
         bool pending = false; // on the reader's queue
-        UINT size = 0; // pixels it was made at: a new screen scale makes it again
+        UINT size = 0; // pixels it was asked for at: a new screen scale makes it again
+        UINT ask = 0; // what the shell was asked for: less than now, as memory was short, and it's made again
+        bool open = false; // its app had a window when last looked at
     };
     struct Job {
         std::wstring key, aumid, exe;
@@ -54,5 +59,6 @@ public:
         std::wstring key;
         UINT px = 0;
         ComPtr<IWICBitmapSource> pixels;
+        UINT ask = 0; // the size the shell was asked for
     };
 };

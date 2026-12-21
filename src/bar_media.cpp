@@ -1,8 +1,11 @@
 #include "bar.h"
 
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "glyphs.h"
+#include "popmenu.h"
 
 namespace {
 
@@ -10,6 +13,9 @@ constexpr float kPi = 3.14159265f;
 constexpr int kBlobs = 5; // a few big soft blobs across the player, as on island's media card
 constexpr double kQuietRebindSec = 2.5; // a song this long without a sound is listened for on the default output again
 constexpr WPARAM kIslandStage = 110; // astraeus' host opens its fullscreen player on this command
+constexpr float kCoverBlurSigma = 26; // the player's backdrop and the box behind a wide cover, for a cover at its full 512 px
+constexpr UINT kCoverBlurPx = 128; // so soft that this many pixels show all of it
+constexpr float kFolded = 0.5f; // dips of the player still up: under this it's shut
 constexpr float kArtBgSigma = 3; // album art background: just softened, the cover clearly itself; the default look is already a color wash
 constexpr float kArtBgDim = 0.18f, kArtBgVeilTop = 0.08f, kArtBgVeilBot = 0.55f; // clear at the top, deeper under the row; white text still holds on a white cover
 
@@ -54,6 +60,13 @@ void WaveLine(Canvas& c, float a0, float a1, float cy, float amp, double now, Co
 namespace {
 constexpr double kLyricLead = 0.015; // wake just past a line's edge, never just before it
 constexpr double kLyricMaxWait = 60; // seconds: a long gap still checks back
+constexpr UINT kLyricRetryMs = 15000; // a lookup that hasn't answered by kLyricWaitMs, offline say: asked again this slowly
+constexpr int kNudgeMs = 250, kNudgeMax = 5000; // one step of the lyrics' timing, and as far as it's kept on disk
+constexpr float kWordsSize = 17, kWordsInset = 8, kWordsAnchor = 0.34f; // the player's lyrics: their type, the air over and under the column, how far down it the sung line sits
+constexpr float kStrongDim = 0.8f, kStrongUnsung = 0.6f; // in high contrast: the lines out of turn, and the words still to come
+constexpr float kWordsGap = 4; // between the song's own room and the column
+constexpr float kStillStiff = 9216; // reduced motion: a spring this tight is there within a few frames, a jump rather than a glide; much tighter and its steps overshoot
+constexpr size_t kMenuApps = 12, kMenuHint = 32; // apps in the follow list; a song's title beside its app, letters
 sys::LyricSrc& Lyrics() { // one lookup for every screen's dock
     static sys::LyricSrc src;
     return src;
@@ -64,30 +77,195 @@ void Bar::SyncLyrics() {
     KillTimer(hwnd, kLyricTimer);
     int line = -1;
     std::wstring words;
-    bool want = cfg.dockLyrics && cfg.song && hasTrack && track.music && !track.title.empty();
-    if (!want) lyrKey.clear();
+    UINT wait = 0; // until the timer's next turn, 0 for none
+    auto within = [&](UINT ms) { wait = wait ? (std::min)(wait, ms) : ms; };
+    bool dock = DockWords(), player = PlayerWords(), want = dock || player || (HasWords() && !lyrAskKey.empty()); // versions asked for are waited for, whatever closed meanwhile
+    std::shared_ptr<const sys::Lyrics> doc;
+    bool show = false;
+    if (!want) lyrKey.clear(), lyrAskKey.clear(), lyrOld.reset();
     if (want) {
         std::wstring key = sys::LyricSrc::Key(track.title, track.artist);
-        if (key != lyrKey) lyrKey = key, Lyrics().Want(track.title, track.artist, track.album, track.duration / 1e7);
+        ULONGLONG tick = GetTickCount64();
+        if (key != lyrKey) lyrKey = key, lyrSince = tick, Lyrics().Want(track.title, track.artist, track.album, track.duration / 1e7);
         auto ly = Lyrics().Get(key);
+        if (lyrOld && (ly != lyrOld || tick > lyrOldUntil)) lyrOld.reset();
+        if (lyrOld) within(kLyricPollMs); // the version just picked is still on its way
+        if (player) {
+            bool known = ly && ly->done;
+            if (known && !ly->lines.empty()) doc = ly;
+            show = doc || (!known && lyrShow && tick - lyrSince < kLyricHoldMs); // a song without lyrics has the narrow player; the next song's get a moment to arrive
+            if (known && ly->interim && tick - lyrSince < kLyricWaitMs) within(kLyricPollMs); // a word-timed version may still replace it
+        }
         if (!ly || !ly->done) {
-            SetTimer(hwnd, kLyricTimer, kLyricPollMs, nullptr); // still being looked up
-        } else if (!ly->lines.empty()) {
-            double at = track.Elapsed() / 1e7 + ly->offsetMs / 1000.0, next = -1;
+            bool late = tick - lyrSince > kLyricWaitMs; // it failed, or nearly: no fast looks for the rest of the song
+            if (late) Lyrics().Want(track.title, track.artist, track.album, track.duration / 1e7); // nothing while it's under way or failed a moment ago
+            if (!late || track.playing) within(late ? kLyricRetryMs : kLyricPollMs); // still being looked up; paused, the song carrying on asks again
+        } else if (dock && !ly->lines.empty()) {
+            double at = track.Elapsed() / 1e7 - ly->offsetMs / 1000.0, next = -1;
             for (size_t i = 0; i < ly->lines.size(); ++i) {
                 const sys::LyricLine& l = ly->lines[i];
                 if (at >= l.start && at < l.end) { line = (int)i, words = l.text, next = l.end; break; }
                 if (l.start > at) { next = l.start; break; }
             }
-            if (track.playing && next > at) SetTimer(hwnd, kLyricTimer, (UINT)((std::min)(next - at + kLyricLead, kLyricMaxWait) * 1000), nullptr);
+            if (track.playing && next > at) within((UINT)((std::min)(next - at + kLyricLead, kLyricMaxWait) * 1000));
+        }
+        if (lyrAskKey != key) {
+            lyrAskKey.clear(); // the song moved on: nobody waits for its versions now
+        } else if (lyrAskUntil) {
+            std::vector<sys::LyricChoice> list;
+            int current = 0;
+            if (!popmenu::Up() && (Lyrics().Versions(key, list, current) || tick > lyrAskUntil)) { // never over a menu being read: their turn comes as it closes
+                lyrAskUntil = 0;
+                PostMessageW(hwnd, WM_APP_MENU, kMenuVersions, 0); // a menu runs its own loop: not from here
+            } else {
+                line = -2, words = L"Finding versions\u2026"; // in the song's place until their menu opens
+                within(kLyricPollMs);
+            }
         }
     }
-    if (line == lyrLine) return;
+    if (wait) SetTimer(hwnd, kLyricTimer, wait, nullptr);
+    if (mediaOpen && (doc != lyrDoc || show != lyrShow)) lyrDoc = doc, lyrShow = show, Redraw(); // closing, it keeps what it shows until it has folded away
+    if (line == lyrLine && words == lyrText) return; // another version's line can have the same place and other words
     lyrLine = line;
     lyrPrev = lyrText;
     lyrText = words;
     lyrSwap = ui.Now();
     Redraw();
+}
+
+void Bar::SyncWords() {
+    if ((!mediaOpen && mediaSpring.value < 0.5f) || (!lyrShow && lyrWide <= 0)) { // folded away, or narrow again: nothing of them is kept
+        lyrView.reset(), lyrDoc.reset();
+        lyrShow = false, lyrWide = 0;
+        return;
+    }
+    if (!lyrView) lyrView = std::make_unique<LyricView>();
+    LyricView::Look l;
+    l.anchor = kWordsAnchor;
+    if (look.reduceMotion) l.stiff = kStillStiff, l.stiffStep = 0, l.damp = 1;
+    if (theme::Contrast()) l.dim = kStrongDim, l.dimLit = kStrongUnsung, l.dimStep = 0, l.haze = 0; // nothing faint or out of focus
+    lyrView->Style(l);
+    lyrView->Sync(ctx.Get(), lyrDoc, kLyrW, kWordsSize);
+    ctx->SetDpi(96 * scale, 96 * scale); // baked for the screen's real pixels: the passes scale by their transform instead
+    lyrView->Prepare(ctx.Get());
+    ctx->SetDpi(96, 96);
+    ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void Bar::DrawWords(float x, const Theme& t) {
+    float a = anim::Clamp01((lyrWide - 0.4f) / 0.6f); // in once there's room for them
+    if (!lyrView || a <= 0.01f) return;
+    Canvas& c = ui.C();
+    D2D1_RECT_F r = Rect(x, pill.top + CallH() + kWordsInset, kLyrW, kMediaRise - 2 * kWordsInset);
+    if (!lyrDoc || !lyrView->Has()) {
+        if (lyrShow) lyrView->Waiting(c, r, a, t, ui.Now()), ui.KeepAlive(); // three dots while the next song's are looked up
+        return;
+    }
+    double shift = lyrDoc->offsetMs / 1000.0;
+    double jump = lyrView->Draw(ctx.Get(), c, ui, r, track.Elapsed() / 1e7 - shift, a, t, track.playing);
+    if (jump >= 0 && track.canSeek && track.duration > 0) Player().Seek((std::clamp)((jump + shift) * 1e7 / (double)track.duration, 0.0, 1.0)); // a line clicked: the song goes there
+    if (lyrView->Busy()) ui.Wake(); // lines gliding: every frame counts its time in full
+    else if (track.playing) ui.KeepAlive(); // the sung words light up as they go
+}
+
+void Bar::SongMenu() {
+    constexpr UINT kOpen = 1, kAuto = 2, kWrong = 3, kEarlier = 4, kLater = 5, kApp = 100;
+    bool song = hasTrack && !track.title.empty(), lyrics = LyricsOn();
+    const std::wstring key = sys::LyricSrc::Key(track.title, track.artist); // the song this menu is about
+    std::vector<sys::MediaSource> apps;
+    std::wstring pinned;
+    Player().Sources(apps, pinned);
+    if (!song && apps.empty()) return; // nothing to open, follow or fix
+    if (apps.size() > kMenuApps) apps.resize(kMenuApps);
+
+    std::vector<popmenu::Item> items;
+    if (song && !mediaOpen) items.push_back({.id = kOpen, .glyph = glyph::Music, .label = L"Open player"}), items.push_back(popmenu::Sep());
+    items.push_back(popmenu::Section(L"Follow"));
+    items.push_back({.id = kAuto, .glyph = glyph::Refresh, .label = L"Automatic", .checked = pinned.empty()});
+    for (size_t i = 0; i < apps.size(); ++i) {
+        std::wstring title = apps[i].title;
+        if (title.size() > kMenuHint) title = title.substr(0, kMenuHint - 1) + L"\u2026";
+        items.push_back({.id = kApp + (UINT)i, .glyph = apps[i].music ? glyph::Music : glyph::Movie, .label = apps[i].app, .hint = title, .checked = !pinned.empty() && apps[i].id == pinned});
+    }
+    if (lyrics) {
+        auto ly = Lyrics().Get(key);
+        bool known = ly && ly->done, timed = known && !ly->lines.empty();
+        std::wstring head = L"Lyrics";
+        if (timed && ly->offsetMs) {
+            wchar_t by[32];
+            swprintf_s(by, L"  \u00B7  %.2f s %s", std::abs(ly->offsetMs) / 1000.0, ly->offsetMs > 0 ? L"later" : L"earlier");
+            head += by;
+        }
+        items.push_back(popmenu::Sep());
+        items.push_back(popmenu::Section(head));
+        items.push_back({.id = kWrong, .glyph = glyph::Edit, .label = L"Wrong lyrics?", .disabled = !known || !lyrAskKey.empty()});
+        items.push_back({.id = kEarlier, .glyph = glyph::ChevronLeft, .label = L"Lyrics earlier", .disabled = !timed});
+        items.push_back({.id = kLater, .glyph = glyph::ChevronRight, .label = L"Lyrics later", .disabled = !timed});
+    }
+    POINT p{};
+    GetCursorPos(&p);
+    popmenu::Head head{.title = song ? track.title : L"Nothing playing", .sub = song ? track.artist : L"", .glyph = glyph::Music};
+    songMenuUp = true;
+    UINT pick = popmenu::Pick(hwnd, items, {.at = p, .h = popmenu::Place::Left, .v = popmenu::Place::Auto}, shellNow, scale, &head);
+    songMenuUp = false;
+    HWND back = tasks ? tasks->Fore() : nullptr; // the bar never keeps the keyboard
+    if (back && back != hwnd && IsWindow(back)) SetForegroundWindow(back);
+    if (pick == kAuto) return Player().Follow(L"");
+    if (pick >= kApp && pick < kApp + apps.size()) return Player().Follow(apps[pick - kApp].id);
+    if (pick == kOpen) {
+        if (hasTrack) Anchor(Mid(mediaR), false), SetMediaOpen(true);
+        return;
+    }
+    if (!pick || !LyricsOn() || key != sys::LyricSrc::Key(track.title, track.artist)) return; // the song may have changed under the menu
+    if (pick == kWrong) {
+        Lyrics().AskVersions(track.title, track.artist, track.album, track.duration / 1e7);
+        lyrAskKey = key, lyrAskUntil = GetTickCount64() + kLyricWaitMs, lyrAskAt = p;
+        SyncLyrics();
+        return;
+    }
+    auto ly = Lyrics().Get(key); // as it is now: the final version may have replaced an early one
+    if (!ly) return;
+    Lyrics().SetOffset(key, std::clamp(ly->offsetMs + (pick == kLater ? kNudgeMs : -kNudgeMs), -kNudgeMax, kNudgeMax));
+    for (Bar* b : Docks()) b->SyncLyrics(); // every screen's dock sings the same line
+}
+
+void Bar::VersionsMenu() {
+    constexpr UINT kNone = 1, kVersion = 100;
+    if (popmenu::Up()) { // one opened while this was on its way: asked again until it has gone
+        lyrAskUntil = GetTickCount64();
+        SetTimer(hwnd, kLyricTimer, kLyricPollMs, nullptr);
+        return;
+    }
+    const std::wstring key = std::exchange(lyrAskKey, std::wstring{});
+    auto same = [&] { return LyricsOn() && key == sys::LyricSrc::Key(track.title, track.artist); };
+    if (key.empty() || !same()) return;
+    std::vector<sys::LyricChoice> list;
+    int current = -2;
+    Lyrics().Versions(key, list, current); // given up on: the list stays empty, and says so
+    std::vector<popmenu::Item> items;
+    if (list.empty()) items.push_back({.glyph = glyph::Search, .label = L"No versions found", .disabled = true});
+    for (size_t i = 0; i < list.size(); ++i)
+        items.push_back({.id = kVersion + (UINT)i, .glyph = list[i].worded ? glyph::Music : glyph::Doc, .label = list[i].source + (i == 0 ? L"  \u00B7  best match" : L""),
+                         .hint = std::wstring(list[i].worded ? L"Word by word" : L"Line by line") + L"  \u00B7  " + std::to_wstring(list[i].lines) + L" lines", .checked = current == (int)i});
+    if (!list.empty()) {
+        items.push_back(popmenu::Sep());
+        items.push_back({.id = kNone, .glyph = glyph::Close, .label = L"No lyrics", .checked = current == -1});
+    }
+    popmenu::Head head{.title = L"Wrong lyrics?", .sub = track.title, .glyph = glyph::Music};
+    songMenuUp = true;
+    UINT pick = popmenu::Pick(hwnd, items, {.at = lyrAskAt, .h = popmenu::Place::Left, .v = popmenu::Place::Auto}, shellNow, scale, &head);
+    songMenuUp = false;
+    HWND back = tasks ? tasks->Fore() : nullptr;
+    if (back && back != hwnd && IsWindow(back)) SetForegroundWindow(back);
+    int to = pick >= kVersion ? (int)(pick - kVersion) : -1;
+    if (!pick || to == current || !same()) return;
+    auto old = Lyrics().Get(key);
+    Lyrics().PickVersion(track.title, track.artist, track.album, track.duration / 1e7, to);
+    for (Bar* b : Docks()) {
+        b->lyrKey.clear(); // asked for again
+        b->lyrOld = old, b->lyrOldUntil = GetTickCount64() + kLyricWaitMs; // swapped on the lyrics' own thread, a moment from now
+        b->SyncLyrics();
+    }
 }
 
 void Bar::OnMedia() {
@@ -115,6 +293,7 @@ void Bar::SyncCover() {
         coverBlur.Reset();
         coverBg.Reset();
         coverSrc.Reset();
+        if (canvas) canvas->ForgetImages(); // its brushes held the old song's pictures
         if (bytes) coverSrc = gfx::Decode(track.cover->data(), track.cover->size(), 512);
         coverTint = coverSrc != nullptr;
         if (coverTint) SetMedia(Make(mediaSeed = theme::FromBmp(coverSrc.Get())));
@@ -124,18 +303,26 @@ void Bar::SyncCover() {
     if (!cover) {
         if (!coverSrc && bytes) coverSrc = gfx::Decode(track.cover->data(), track.cover->size(), 512); // a new device: the same art again
         if (coverSrc && SUCCEEDED(ctx->CreateBitmapFromWicBitmap(coverSrc.Get(), nullptr, &cover))) {
-            coverBlur = gfx::BakeBlur(ctx.Get(), cover.Get(), 26.0f); // heavy blur for the player's backdrop, baked once
+            coverBlur = gfx::BakeBlur(ctx.Get(), cover.Get(), kCoverBlurSigma, kCoverBlurPx); // heavy blur for the player's backdrop, baked once
             coverSrc.Reset(); // on the device now: its megabyte of pixels goes
         }
     }
-    if (artBg && cover && !coverBg) coverBg = gfx::BakeBlur(ctx.Get(), cover.Get(), kArtBgSigma); // once per cover, never per frame
+}
+
+void Bar::SyncArtBg() {
+    bool wanted = artBg && cover && (mediaOpen || mediaSpring.value >= kFolded || Inside(mediaR, input.mouse)); // from the hover on: there before the player can open
+    if (wanted) {
+        if (!coverBg) coverBg = gfx::BakeBlur(ctx.Get(), cover.Get(), kArtBgSigma); // once per opening, never per frame
+    } else if (coverBg) {
+        coverBg.Reset();
+        if (canvas) canvas->ForgetImages(); // its brush would keep the pixels
+    }
 }
 
 void Bar::SetArtBg(bool on) {
     if (on == artBg) return;
     artBg = on;
-    if (!on) coverBg.Reset(); // off: its pixels go; the next frame bakes it again when on
-    Redraw();
+    Redraw(); // the next frame bakes it or lets it go, see SyncArtBg
 }
 
 bool Bar::StepBars(float dt, double now) {
@@ -256,7 +443,7 @@ void Bar::DrawPlayer(ID2D1Geometry* shape) {
         c.Image(coverBlur.Get(), pill, 0, 0.6f * a);
         c.FillV(pill, 0, t.veil.Alpha(0.58f * a), t.veil.Alpha(0.92f * a)); // darker toward the row, so it stays legible even over a white cover
     }
-    if (StepSwell(ui.Dt(), hasTrack && track.playing)) {
+    if (StepSwell(ui.Real(), hasTrack && track.playing)) {
         ui.KeepAlive(); // animate until fully faded
         bool faint = artBg && coverBg;
         if (faint) rt->PushLayer(D2D1::LayerParameters(pill, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), vizAlpha / 100.0f), nullptr);
@@ -268,7 +455,7 @@ void Bar::DrawPlayer(ID2D1Geometry* shape) {
 
     // widgets draw at full ink: fade them as one, clipped to the island while it grows
     rt->PushLayer(D2D1::LayerParameters(pill, shape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr);
-    float px = W / 2 - kMediaW / 2, y0 = pill.top + CallH() + 22; // laid out at full width, so nothing slides as it opens
+    float px = W / 2 - MediaW() / 2, y0 = pill.top + CallH() + 22; // laid out at full width, so nothing slides as it opens
     D2D1_RECT_F art = Rect(px + 24, y0, 134, 134);
     HWND island = hasTrack ? FindWindowW(L"AstraeusHost", nullptr) : nullptr; // astraeus is here: its fullscreen player, the one with the lyrics
     Ui::Hit artHit = island ? ui.Button(Ui::Id("mp.art"), art) : Ui::Hit{};
@@ -319,6 +506,8 @@ void Bar::DrawPlayer(ID2D1Geometry* shape) {
         Player().CycleRepeat();
     if (track.shuffle) c.Dot({cx - 108, cy + 15}, 2.2f, t.accentHi); // on, as island marks it
     if (track.repeat) c.Dot({cx + 108, cy + 15}, 2.2f, t.accentHi);
+    DrawWords(px + kMediaW + kWordsGap, t);
     rt->PopLayer();
+    if (mediaOpen && ui.RClick(pill)) PostMessageW(hwnd, WM_APP_MENU, kMenuSong, 0); // the song's menu, after the frame
 }
 

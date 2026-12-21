@@ -5,23 +5,80 @@
 
 #include <shellapi.h>
 
+#include <atomic>
 #include <cmath>
 #include <thread>
 #include <cwctype>
 
+#include "faces_state.h"
 #include "glyphs.h"
+#include "holidays.h"
 
 namespace {
 
 constexpr float kPad = 16, kTileH = 74, kGapY = 8, kPillH = 40, kFootH = 40; // island's quick settings grid: tile, row gap, slider, footer
-constexpr int kQsCols = 4, kQsTiles = 14, kQsCommon = 8; // the first eight always show, the rest behind "more"
+constexpr int kQsCols = 4, kQsTiles = 15, kQsCommon = 8; // the first eight always show, the rest behind "more"; hdr comes on top where a screen has it
 constexpr float kQsSetW = 140; // the named settings button in the footer
 constexpr float kMoreH = 26; // windows' own set, four across
 constexpr float kListHead = 52, kListRow = 40, kListFoot = 44; // a list page: its head, a row, its foot
 constexpr int kListRows = 6; // networks, devices or outputs shown at once; the rest are in settings
 constexpr float kCalHead = 40, kCalDow = 22, kCalCell = 34, kCalFoot = 44; // month title, weekday initials, one day, today's date
 constexpr float kCalAgenda = 112; // the picked day's events, under the month: a head and three rows
+constexpr float kPwSize = 32, kPwStep = 40, kPwRing = 2.5f; // the session buttons, one to the next, and the ring a hold fills
+constexpr float kPwHold = 0.9f; // seconds held before signing out, restarting or shutting down: a stray click costs open work
+constexpr float kPi = 3.14159265f;
 
+// the same for every screen's dock, so not any one bar's
+bool keepAwake = false; // for this session only: windows drops the request when we leave. a restart carries it over, see SaveForRestart
+bool hdrCan = false, hdrOn = false; // as last read; the ui thread's own
+enum HdrRead { kHdrUnread = -1, kHdrNone, kHdrOff, kHdrOn };
+std::atomic<int> hdrRead{kHdrUnread}; // the poller's answer, taken by OnPolled
+std::atomic<int> hdrWant{-1}; // 0 or 1: a switch the poller still has to make
+std::atomic<bool> hdrAsk{false}; // read it on the next wake: only wanted while quick settings is open
+
+constexpr wchar_t kHandOver[] = L"HandOver"; // what the next dock carries on with after a restart; gone once it's read
+constexpr double kHandOverSec = 300; // older than this and it wasn't that restart: the new dock never came up then
+
+double WallNow() { // seconds; uptime ones wouldn't do for a restart of the pc in between
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return (double)((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 1e7; // 100 ns units
+}
+
+}
+
+void Bar::SaveForRestart() { // an update or another screen restarts the dock with nobody there: what they left running goes on
+    namespace st = faces::state;
+    const FocusRun& f = focusRun;
+    bool counting = st::TimerRunning();
+    double timer = counting ? st::TimerLeft() : st::TimerHeld(); // -1: at rest
+    double focus = f.end > 0 ? f.end - (double)GetTickCount64() / 1000 : f.held;
+    if (!keepAwake && timer < 0 && !f.On()) return;
+    wchar_t all[256];
+    swprintf_s(all, L"%.3f %d %.3f %d %.3f %d %.3f %d %d", WallNow(), keepAwake ? 1 : 0, timer, counting ? 1 : 0, focus, f.end > 0 ? 1 : 0, f.On() ? f.len : 0.0, f.rest ? 1 : 0, f.round);
+    sys::SaveText(kHandOver, all);
+}
+
+void Bar::TakeFromRestart() {
+    std::wstring all = sys::ReadText(kHandOver);
+    if (all.empty()) return;
+    prefs::Delete(kHandOver);
+    double at = 0, timer = -1, focus = 0, len = 0;
+    int awake = 0, counting = 0, focusing = 0, rest = 0, round = 1;
+    if (swscanf_s(all.c_str(), L"%lf %d %lf %d %lf %d %lf %d %d", &at, &awake, &timer, &counting, &focus, &focusing, &len, &rest, &round) != 9) return;
+    double gone = WallNow() - at;
+    if (gone < 0 || gone > kHandOverSec) return;
+    if (awake) keepAwake = true, sys::SetAwake(true);
+    if (timer >= 0) {
+        faces::state::TimerRestore((std::max)(counting ? timer - gone : timer, 0.0), counting != 0); // ran out meanwhile: it rings now
+        SyncBell();
+    }
+    if (len <= 0) return;
+    focusRun = {};
+    focusRun.len = len, focusRun.rest = rest != 0, focusRun.round = (std::max)(round, 1);
+    if (focusing) focusRun.end = (double)GetTickCount64() / 1000 + focus - gone;
+    else focusRun.held = focus;
+    StepFocus(); // paused: nothing to step
 }
 
 void Keys(std::initializer_list<WORD> keys) { // a windows shortcut, as if typed: the flyouts windows keeps for itself
@@ -76,21 +133,90 @@ int BtGlyph(int kind) {
 void Bar::SyncAudio() {
     if (!spk) spk = std::make_unique<sys::AudioDev>(sys::AudioDev::Spk()); // made on first need, not at start
     if (!mic) mic = std::make_unique<sys::AudioDev>(sys::AudioDev::Micro());
-    spk->Refresh(); // the default device may have changed since
-    mic->Refresh();
+}
+
+void Bar::ReadToggles() {
+    if (spk) spk->Refresh(); // the default device may have changed since
+    if (mic) mic->Refresh();
+    Toggles s;
+    s.nightCan = sys::NightLightAvailable();
+    s.nightOn = s.nightCan && sys::NightLightOn();
+    s.saverOn = sys::SaverOn();
+    s.micReady = mic && mic->Ready();
+    s.micMuted = s.micReady && mic->Muted(); // no microphone reads as on, with the tile disabled
+    s.notifCleared = prefs::ReadNum(L"NotifCleared", 0);
+    TakeToggles(s, spk ? spk->Level() : volShown, spk ? spk->Muted() : muteShown);
+    ShareToggles();
+}
+
+void Bar::TakeToggles(const Toggles& s, float vol, bool muted) {
+    auto pct = [](float v) { return std::lround(v * 100); }; // whole percents are all that shows
+    bool changed = !(s == toggles) || pct(vol) != pct(volShown) || muted != muteShown;
+    bool cleared = s.notifCleared != toggles.notifCleared;
+    toggles = s, volShown = vol, muteShown = muted;
+    if (cleared) CountUnread(); // the icons' counts go with them
+    if (changed) Redraw();
+}
+
+void Bar::ShareToggles() {
+    for (Bar* b : Docks())
+        if (b != this) b->TakeToggles(toggles, volShown, muteShown);
+}
+
+void Bar::SetVol(float v) {
+    if (!spk) return;
+    v = anim::Clamp01(v);
+    (lead ? lead : this)->volSetAt = GetTickCount64();
+    spk->SetLevel(v);
+    volShown = v; // what was asked for, not read back: a drag would pay for it on every move
+    if (v > 0) muteShown = false; // raising it unmutes
+    ShareToggles();
+    Redraw();
+}
+
+void Bar::SetSpkMuted(bool muted) {
+    if (!spk) return;
+    (lead ? lead : this)->volSetAt = GetTickCount64();
+    spk->SetMuted(muted);
+    muteShown = spk->Muted();
+    ShareToggles();
+    Redraw();
+}
+
+void Bar::SetBright(int percent) {
+    (lead ? lead : this)->brightSetAt = GetTickCount64();
+    brightPct = percent;
+    bright.Set(percent);
+}
+
+void Bar::SetMicMuted(bool muted) {
+    if (!mic) return;
+    mic->SetMuted(muted);
+    toggles.micMuted = mic->Muted();
+    ShareToggles();
+    Redraw();
+}
+
+bool Bar::SetSaver(bool on) {
+    if (!sys::SetSaver(on)) return false;
+    toggles.saverOn = on; // windows reports it a moment later: read back now, it would still say the old state
+    ShareToggles();
+    Redraw();
+    return true;
+}
+
+void Bar::SetNight(bool on) {
+    sys::SetNightLight(on);
+    ReadToggles(); // stays as it was if windows' layout isn't one we know
+    Redraw();
 }
 
 void Bar::PollStatus() { // the slow timer: anything the bars show that windows doesn't tell us about by itself
+    if (qsOpen) hdrAsk = true; // win+alt+b may have flipped it
+    if (qsOpen && lead && lead->pollWake) SetEvent(lead->pollWake); // another screen's dock has no poller of its own
     if (pollWake) SetEvent(pollWake); // network, battery and the bin are read on the poller: their answers come back as WM_APP_POLLED
-    SyncDesktops();
+    ReadToggles(); // a volume set elsewhere, e.g. by the keyboard's keys, or night light in windows' settings
     bool changed = false;
-    if (spk) {
-        spk->Refresh();
-        float v = spk->Level();
-        bool m = spk->Muted();
-        changed = changed || std::fabs(v - volShown) > 0.004f || m != muteShown; // a volume set elsewhere, e.g. by the keyboard's keys
-        volShown = v, muteShown = m;
-    }
     std::wstring was = lang;
     SyncLang();
     if (int64_t s = sys::NotifStamp(); s != notifStamp) { // the notification store changed: something new may have come
@@ -111,6 +237,10 @@ void Bar::StartPoller() { // one thread that sleeps until asked: the wlan, netwo
         CoInitializeEx(nullptr, COINIT_MULTITHREADED); // the network list manager is com
         int round = 0;
         while (WaitForSingleObject(wake, INFINITE) == WAIT_OBJECT_0 && !pollStop) {
+            int want = hdrWant;
+            if (want >= 0) sys::SetHdr(want != 0), hdrAsk = true; // the screens blink as they switch, which would hold the ui thread up
+            if (hdrAsk.exchange(false)) hdrRead = !sys::HdrCan() ? kHdrNone : sys::Hdr() ? kHdrOn : kHdrOff;
+            if (want >= 0) hdrWant.compare_exchange_strong(want, -1); // done only once it's read back: until then OnPolled drops older answers. a newer click stays, and has woken us again
             auto* r = new Polled{sys::ReadStatus(), -1};
             if (binAsk.exchange(false) || round++ % 6 == 0) { // the bin each minute, or at once when asked: it walks every drive's bin
                 SHQUERYRBINFO q = {sizeof(q)};
@@ -133,9 +263,20 @@ void Bar::StopPoller() {
 
 void Bar::OnPolled(LPARAM lp) {
     std::unique_ptr<Polled> r(reinterpret_cast<Polled*>(lp));
+    sys::ReadPower(r->status); // the bins were walked since it was read, and OnPower may have said something newer
     TakeStatus(r->status, r->bin);
     for (Bar* b : Docks())
         if (b != this) b->TakeStatus(r->status, r->bin); // one read for every screen's dock
+    if (status.battery != (acNote != nullptr)) SyncLive(); // a battery, seen for the first time or taken out: its notices are listened for only with one
+    if (hdrWant >= 0) return; // flipped, and not switched yet: that answer is on its way
+    int hdr = hdrRead.exchange(kHdrUnread);
+    if (hdr == kHdrUnread) return; // not read this time
+    bool can = hdr != kHdrNone, on = hdr == kHdrOn;
+    if (can == hdrCan && on == hdrOn) return;
+    hdrCan = can, hdrOn = on;
+    if (qsOpen) Redraw();
+    for (Bar* b : Docks())
+        if (b != this && b->qsOpen) b->Redraw();
 }
 
 void Bar::TakeStatus(const sys::Status& s, int bin) {
@@ -224,7 +365,7 @@ void Bar::SyncLang() {
 // ---- quick settings ----
 
 float Bar::QuickRise() const {
-    int rows = ((qsMore ? kQsTiles : kQsCommon) + kQsCols - 1) / kQsCols; // rounded up: a part row still takes a full row
+    int rows = ((qsMore ? kQsTiles + (hdrCan ? 1 : 0) : kQsCommon) + kQsCols - 1) / kQsCols; // rounded up: a part row still takes a full row
     // the grid page: tiles, more, volume, brightness (none on desktops), footer
     if (qsPage == 0) return kPad + rows * (kTileH + kGapY) - 4 + kMoreH + kPillH + (brightPct >= 0 ? kPillH + 6 : 0) + 6 + kFootH + 10;
     size_t n = qsPage == 1 ? nets.size() : qsPage == 2 ? devs.size() : outs.size(); // a list page grows with its rows, up to kListRows
@@ -280,8 +421,7 @@ void Bar::QuickMain(const Theme& t, const D2D1_RECT_F& r) {
     bool wifiOn = radios.WifiOn(), btOn = radios.BtOn();
     bool air = radios.HasWifi() && !wifiOn && (!radios.HasBt() || !btOn); // shown as airplane mode when every radio is off
     std::wstring wifiSub = !radios.HasWifi() ? (status.online ? L"Ethernet" : L"No adapter") : !wifiOn ? L"Off" : status.wifi ? status.ssid : L"Not connected";
-    bool micOff = mic && mic->Ready() && mic->Muted(); // no microphone reads as on, with the tile disabled
-    bool saver = sys::SaverOn(), night = sys::NightLightOn();
+    const bool micOff = toggles.micMuted, saver = toggles.saverOn, night = toggles.nightOn; // as last read: a frame asks windows nothing
     int k = 0;
     auto tile = [&](const char* id, int glyph, const wchar_t* label, const std::wstring& sub, bool on, bool enabled) { // the next cell of the grid
         D2D1_RECT_F cell = Rect(r.left + (k % kQsCols) * (tw + 10), y + (k / kQsCols) * (kTileH + kGapY), tw, kTileH);
@@ -305,22 +445,33 @@ void Bar::QuickMain(const Theme& t, const D2D1_RECT_F& r) {
     bool hotBusy = hotspotSwitching && hotspot.Busy(); // a re-read as the panel opens keeps showing what was last known
     if (tile("qs.hot", 0xE1E2, L"Hotspot", hotBusy ? L"Working\u2026" : hotspot.On() ? hotspot.Name() : L"Off", hotspot.On(), hotspot.Available() && !hotBusy))
         hotspotSwitching = true, hotspot.Set(!hotspot.On(), hwnd, WM_APP_HOTSPOT); // windows' own tethering, shared from this pc's connection
-    if (tile("qs.saver", 0xEA35, L"Energy saver", saver ? L"On" : L"Off", saver, true) && !sys::SetSaver(!saver)) SetPanel(Panel::None); // couldn't switch it here: settings opened instead
-    if (tile("qs.night", 0xF03D, L"Night light", night ? L"On" : L"Off", night, sys::NightLightAvailable())) sys::SetNightLight(!night);
-    if (tile("qs.mic", micOff ? glyph::MicOff : glyph::Mic, L"Microphone", micOff ? L"Muted" : L"On", !micOff, mic && mic->Ready())) mic->SetMuted(!micOff);
+    if (tile("qs.saver", 0xEA35, L"Energy saver", saver ? L"On" : L"Off", saver, true) && !SetSaver(!saver)) SetPanel(Panel::None); // couldn't switch it here: settings opened instead
+    if (tile("qs.night", 0xF03D, L"Night light", night ? L"On" : L"Off", night, toggles.nightCan)) SetNight(!night);
+    if (tile("qs.mic", micOff ? glyph::MicOff : glyph::Mic, L"Microphone", micOff ? L"Muted" : L"On", !micOff, toggles.micReady)) SetMicMuted(!micOff);
     if (tile("qs.dnd", glyph::Dnd, L"Do not disturb", dnd ? L"On" : L"Off", dnd, true)) SetQuiet(!dnd); // the same switch as the calendar's
+    auto badge = [&](const wchar_t* word, float wide, Color ink) { // the icon font has no glyph for these: their letters in a small frame where the icon sits
+        D2D1_RECT_F b = Rect(lastTile.left + 24.5f - wide / 2, lastTile.top + 17, wide, 15);
+        c.Stroke(b, 3.5f, ink, 1.5f);
+        c.Text(word, b, Weight::Semi, 8, ink, Align::Center);
+    };
     if (qsMore) { // the ones used now and then, behind "more"
+    if (tile("qs.awake", glyph::Coffee, L"Keep awake", keepAwake ? L"On" : L"Off", keepAwake, true)) keepAwake = !keepAwake, sys::SetAwake(keepAwake); // the ui thread's request, and it lives as long as we do
     if (tile("qs.cc", 0, L"Live captions", L"Win+Ctrl+L", false, true)) SetPanel(Panel::None), sys::LiveCaptions();
-    { // the icon font has no captions glyph: a small cc badge where the icon sits
-        D2D1_RECT_F b = Rect(lastTile.left + 14, lastTile.top + 17, 21, 15);
-        c.Stroke(b, 3.5f, t.text, 1.5f);
-        c.Text(L"CC", b, Weight::Semi, 8, t.text, Align::Center);
-    }
+    badge(L"CC", 21, t.text);
     if (tile("qs.cast", glyph::Cast, L"Cast", L"To a screen", false, true)) SetPanel(Panel::None), Keys({VK_LWIN, 'K'}); // windows' own cast flyout has no public api
     if (tile("qs.proj", 0xE0E2, L"Project", L"Display mode", false, true)) SetPanel(Panel::None), sys::Project();
     if (tile("qs.near", glyph::Devices, L"Nearby share", L"Settings", false, true)) SetPanel(Panel::None), sys::NearbySharing();
     if (tile("qs.acc", 0xE92C, L"Accessibility", L"Settings", false, true)) SetPanel(Panel::None), sys::Accessibility();
     if (tile("qs.snip", glyph::Snip, L"Snip", L"Screenshot", false, true)) SetPanel(Panel::None), sys::OpenSnip();
+    if (hdrCan) { // last, so no other tile moves when the first read finds it
+        if (tile("qs.hdr", 0, L"HDR", hdrOn ? L"On" : L"Off", hdrOn, true)) {
+            hdrOn = !hdrOn; // shown at once; read back once the screens have switched
+            hdrWant = hdrOn ? 1 : 0;
+            if (HANDLE wake = lead ? lead->pollWake : pollWake) SetEvent(wake);
+        }
+        ui.Name(hdrOn ? L"HDR, On" : L"HDR, Off"); // or the badge's letters are read out as well
+        badge(L"HDR", 27, hdrOn ? t.accentHi : t.text);
+    }
     }
     y += ((k + kQsCols - 1) / kQsCols) * (kTileH + kGapY) - 4; // past the grid, however many rows it took
     { // more or less, as one quiet line
@@ -338,39 +489,59 @@ void Bar::QuickMain(const Theme& t, const D2D1_RECT_F& r) {
     }
 
     if (spk && spk->Ready()) { // volume: tap the icon to mute, the arrow picks where sound goes
-        float v = spk->Level();
-        bool tap = false, muted = spk->Muted();
+        float v = volShown;
+        bool tap = false, muted = muteShown;
         D2D1_RECT_F pr = Rect(r.left, y, Width(r) - 34, kPillH); // room on the right for the outputs arrow
-        if (w::Pill(ui, t, Ui::Id("qs.vol"), pr, VolumeGlyph(v, muted), v, &tap, muted)) spk->SetLevel(v), volShown = v;
-        if (tap) spk->SetMuted(!muted), muteShown = !muted; // the row's glyph follows at once
+        if (w::Pill(ui, t, Ui::Id("qs.vol"), pr, VolumeGlyph(v, muted), v, &tap, muted)) SetVol(v);
+        if (tap) SetSpkMuted(!muted); // the row's glyph follows at once
         if (w::IconBtn(ui, t, Ui::Id("qs.outs"), {r.right - 15, y + kPillH / 2}, 30, glyph::ChevronRight, 20)) OpenQuickPage(3);
         if (ui.RClick(pr)) jump(3, kModVol); // the sound page, under the volume module
         y += kPillH + 6;
     }
     if (brightPct >= 0) { // negative: no display whose brightness can be set, e.g. an external monitor
         float b = brightPct / 100.0f;
-        if (w::Pill(ui, t, Ui::Id("qs.bright"), Rect(r.left, y, Width(r) - 34, kPillH), glyph::Bright, b, nullptr)) {
-            brightPct = (int)std::lround(b * 100);
-            bright.Set(brightPct); // whole percents, as windows' own slider
-        }
+        if (w::Pill(ui, t, Ui::Id("qs.bright"), Rect(r.left, y, Width(r) - 34, kPillH), glyph::Bright, b, nullptr)) SetBright((int)std::lround(b * 100)); // whole percents, as windows' own slider
         y += kPillH + 6;
     }
 
     float fy = r.bottom - kFootH; // battery, then settings and power
     c.Line({r.left, fy}, {r.right, fy}, t.text.Alpha(0.06f), 1);
     float cy = fy + kFootH / 2 + 2;
+    const wchar_t* hint = nullptr; // what the session button under the mouse wants, said where the settings button sits
     if (powerRow) { // the session: lock, sleep, sign out, restart, shut down
         struct P {
             int glyph;
             void (*run)();
+            const wchar_t* name; // read out
+            const wchar_t* hold; // only for the ones that close apps: held, not clicked
         };
-        const P ps[] = {{glyph::Lock, sys::power::Lock}, {glyph::Sleep, sys::power::Sleep}, {glyph::SignOut, sys::power::SignOut},
-                        {glyph::Restart, sys::power::Restart}, {glyph::Power, sys::power::Shutdown}};
-        for (int i = 0; i < 5; ++i)
-            if (w::IconBtn(ui, t, Ui::Id("qs.pw", i), {r.left + 18 + i * 40.0f, cy}, 32, ps[i].glyph, 19)) {
-                SetPanel(Panel::None); // closed first: lock and sleep would otherwise come back to it open
-                ps[i].run();
+        static const P ps[] = {{glyph::Lock, sys::power::Lock, L"Lock", nullptr}, {glyph::Sleep, sys::power::Sleep, L"Sleep", nullptr},
+                               {glyph::SignOut, sys::power::SignOut, L"Sign out", L"Hold to sign out"}, {glyph::Restart, sys::power::Restart, L"Restart", L"Hold to restart"},
+                               {glyph::Power, sys::power::Shutdown, L"Shut down", L"Hold to shut down"}};
+        for (int i = 0; i < (int)std::size(ps); ++i) {
+            const P& p = ps[i];
+            D2D1_POINT_2F o = {r.left + 18 + i * kPwStep, cy};
+            uint32_t id = Ui::Id("qs.pw", i);
+            bool run = false;
+            if (p.hold) {
+                D2D1_RECT_F hit = Rect(o.x - kPwSize / 2, o.y - kPwSize / 2, kPwSize, kPwSize);
+                float progress = 0;
+                run = ui.Hold(id, hit, kPwHold, progress);
+                ui.Name(p.hold);
+                bool hot = Inside(hit, ui.In().mouse);
+                if (hot || progress > 0) hint = progress > 0 ? L"Keep holding\u2026" : p.hold;
+                float hov = ui.Smooth(id, progress > 0 ? 1.0f : hot ? 0.6f : 0, 18); // as the icon buttons beside it
+                if (hov > 0.001f) c.Dot(o, kPwSize / 2, t.text.Alpha(0.09f * hov));
+                c.Icon(p.glyph, o, 19, t.text);
+                if (progress > 0) c.Arc(o, kPwSize / 2, -kPi / 2, progress * 2 * kPi, t.accent, kPwRing); // fills from twelve o'clock; let go early and nothing happens
+            } else {
+                run = w::IconBtn(ui, t, id, o, kPwSize, p.glyph, 19);
+                ui.Name(p.name);
             }
+            if (!run) continue;
+            SetPanel(Panel::None); // closed first: lock and sleep would otherwise come back to it open
+            p.run();
+        }
     } else if (status.battery) {
         c.Icon(BatteryGlyph(status), {r.left + 12, cy}, 19, status.saver ? t.accentHi : t.textDim);
         std::wstring s = status.percent >= 0 ? std::to_wstring(status.percent) + L"%" : L"Battery"; // a battery that won't report its level
@@ -382,7 +553,8 @@ void Bar::QuickMain(const Theme& t, const D2D1_RECT_F& r) {
                Weight::Medium, 12, t.textDim);
     }
     D2D1_RECT_F set = Rect(r.right - 36 - kQsSetW, cy - 15, kQsSetW, 30); // halobar's own settings, named: a bare gear reads as windows'
-    if (LabelButton(t, Ui::Id("qs.set"), set, glyph::Settings, L"HaloBar settings")) SetSettingsOpen(true);
+    if (hint) c.Text(hint, Rect(set.left, cy - 9, kQsSetW, 18), Weight::Medium, 12, t.textDim, Align::Center);
+    else if (LabelButton(t, Ui::Id("qs.set"), set, glyph::Settings, L"HaloBar settings")) SetSettingsOpen(true);
     if (ui.RClick(set)) SetPanel(Panel::None), Open(L"ms-settings:"); // right click: windows' settings
     // the power button swaps the footer for the session buttons
     if (w::IconBtn(ui, t, Ui::Id("qs.power"), {r.right - 16, cy}, 32, powerRow ? glyph::Close : glyph::PowerNew, 19, true, powerRow)) powerRow = !powerRow;
@@ -466,7 +638,7 @@ void Bar::QuickList(const Theme& t, const D2D1_RECT_F& r) {
                 else if (wifi.CanJoin(n)) passFor == n.raw ? EndPass() : BeginPass(n); // asks for its password right here
                 else SetPanel(Panel::None), Open(L"ms-availablenetworks:"); // enterprise and the like: windows' own sign-in
             }
-            if (!n.profile.empty() && !n.on && ui.RClick(lastRow)) wifi.Forget(n); // as windows' forget
+            if (!n.profile.empty() && !n.on && ui.RClick(lastRow)) qsRight = true, wifi.Forget(n); // as windows' forget; the list stays open
             if (!passFor.empty() && passFor == n.raw) { // the field, right under its network
                 D2D1_RECT_F f = Rect(r.left + 34, y - 2, Width(r) - 34 - 74, 34);
                 c.Fill(f, 17, t.text.Alpha(0.07f));
@@ -490,10 +662,13 @@ void Bar::QuickList(const Theme& t, const D2D1_RECT_F& r) {
             const auto& d = devs[i];
             std::wstring sub = d.pairing ? L"Pairing…" : d.until ? L"Working…" : d.on ? L"Connected" : d.paired ? L"Paired" : L"Tap to pair";
             if (d.battery >= 0) sub += L"  ·  " + std::to_wstring(d.battery) + L"%"; // only devices that report it, mostly headphones
+            bool canForget = d.paired && !d.on && !d.until && !d.pairing; // never one in use or halfway through something
+            if (canForget) sub += L"  ·  right-click to forget";
             if (row(i, BtGlyph(d.kind), d.name, sub, d.on)) {
                 if (d.paired) bt.Connect(d.id, !d.on); // a toggle: connect or disconnect
                 else bt.Pair(d.id); // windows may show its own pin prompt
             }
+            if (canForget && ui.RClick(lastRow)) qsRight = true, bt.Forget(d.id); // unpaired; the list updates itself, and stays open
         }
         more = L"More Bluetooth settings", moreUri = L"ms-settings:bluetooth";
     } else {
@@ -502,7 +677,8 @@ void Bar::QuickList(const Theme& t, const D2D1_RECT_F& r) {
             bool on = o.id == outId;
             if (row(i, o.headphones ? glyph::Headphones : glyph::Speaker, o.name, L"", on) && !on && sys::SetOut(o.id)) {
                 outId = o.id;
-                if (spk) spk->Refresh(); // the volume slider now talks to the new device
+                ReadToggles(); // the volume slider now talks to the new device
+                AskLive(); // and the main dock listens to its level, after this frame
                 Peaks().Refresh(); // and the visualizer listens to it
             }
         }
@@ -524,9 +700,8 @@ float Bar::CalRise() const { return kPad + kCalHead + kCalDow + 6 * kCalCell + k
 
 void Bar::CountUnread() {
     unread.clear();
-    int cleared = prefs::ReadNum(L"NotifCleared", 0);
     for (const auto& n : notifs) {
-        if (n.id <= cleared || notifGone.count(n.id) || n.aumid.empty()) continue;
+        if (n.id <= toggles.notifCleared || notifGone.count(n.id) || n.aumid.empty()) continue;
         std::wstring k = n.aumid;
         for (auto& ch : k) ch = (wchar_t)towlower(ch);
         auto seen = notifSeen.find(k);
@@ -566,10 +741,9 @@ void Bar::LoadNotifs() {
 
 void Bar::DrawNotifs(const Theme& t, const D2D1_RECT_F& r) {
     Canvas& c = ui.C();
-    int cleared = prefs::ReadNum(L"NotifCleared", 0); // everything up to this id was cleared here
     std::vector<const sys::Notif*> shown;
     for (const auto& n : notifs)
-        if (n.id > cleared && !notifGone.count(n.id)) shown.push_back(&n);
+        if (n.id > toggles.notifCleared && !notifGone.count(n.id)) shown.push_back(&n);
     c.Text(L"Notifications", Rect(r.left + 4, r.top + 2, 160, 22), Weight::Medium, 16, t.text);
     c.Text(L"Do not disturb", Rect(r.right - 168, r.top + 5, 110, 16), Weight::Light, 11, t.textDim, Align::Right);
     if (w::Switch(ui, t, Ui::Id("nt.dnd"), {r.right - 25, r.top + 13}, dnd)) SetQuiet(!dnd); // no pills, no banners: the list keeps filling
@@ -635,6 +809,10 @@ void Bar::DrawNotifs(const Theme& t, const D2D1_RECT_F& r) {
             for (const auto& n : notifs) top = (std::max)(top, n.id);
             prefs::SaveNum(L"NotifCleared", (int)top);
             notifGone.clear();
+            toggles.notifCleared = (int)top;
+            CountUnread();
+            ShareToggles();
+            Redraw();
         }
     }
     D2D1_RECT_F all = Rect(r.right - 132, fy, 134, 30); // windows' own centre, for actions only it can take
@@ -700,17 +878,20 @@ void Bar::DrawCalendar(const Theme& t, ID2D1Geometry* shape) {
         uint32_t id = Ui::Id("cal.day", d);
         Ui::Hit h = ui.Button(id, {o.x - 15, o.y - 15, o.x + 15, o.y + 15});
         float hov = ui.Smooth(id + 1, h.hover ? 1.0f : 0, 16);
+        const wchar_t* feast = Holiday(calYear, calMonth, d);
+        if (feast) ui.Name(std::to_wstring(d) + L", " + feast);
         if (h.clicked) calPick = d;
         if (today) {
             c.Glow(o, 22, 22, t.accent.Alpha(0.25f));
             c.Dot(o, 14, t.accent);
-        } else if (picked || hov > 0.01f) {
-            c.Dot(o, 14, t.text.Alpha(picked ? 0.14f : 0.08f * hov));
+        } else {
+            if (feast) c.Dot(o, 14, t.accent.Alpha(0.20f)), c.Ring(o, 14, t.accentHi.Alpha(0.40f), 1); // a holiday: a flat tint with a fine rim, as astraeus' calendar
+            if (picked || hov > 0.01f) c.Dot(o, 14, t.text.Alpha(picked ? 0.14f : 0.08f * hov));
         }
         if (picked && today) c.Ring(o, 16, t.accentHi, 1.5f);
-        c.Text(std::to_wstring(d), {o.x - cw / 2, o.y - 9, o.x + cw / 2, o.y + 9}, today ? Weight::Semi : Weight::Regular, 12.5f, today ? t.onAccent : t.text,
+        c.Text(std::to_wstring(d), {o.x - cw / 2, o.y - 9, o.x + cw / 2, o.y + 9}, today || feast ? Weight::Semi : Weight::Regular, 12.5f, today ? t.onAccent : feast ? t.accentHi : t.text,
                Align::Center);
-        if (cals.HasEvents(calYear, calMonth, d) || TodoDueOn(calYear, calMonth, d)) c.Dot({o.x, o.y + 11}, 1.8f, today ? t.onAccent : t.accentHi); // something on that day, or a to-do due
+        if (Cals().HasEvents(calYear, calMonth, d) || TodoDueOn(calYear, calMonth, d)) c.Dot({o.x, o.y + 11}, 1.8f, today ? t.onAccent : t.accentHi); // something on that day, or a to-do due
     }
     float ay = y + 6 * kCalCell + 4;
     c.Line({r.left, ay}, {r.right, ay}, t.line, 1);

@@ -45,6 +45,15 @@ void ReadWifi(Status& s) {
 
 }
 
+void ReadPower(Status& s) {
+    SYSTEM_POWER_STATUS p{};
+    if (!GetSystemPowerStatus(&p)) return;
+    s.battery = p.BatteryFlag != 128 && p.BatteryFlag != 255; // 128: no battery, 255: unknown
+    s.percent = p.BatteryLifePercent <= 100 ? p.BatteryLifePercent : -1;
+    s.charging = p.ACLineStatus == 1;
+    s.saver = p.SystemStatusFlag == 1;
+}
+
 Status ReadStatus() {
     Status s;
     NLM_CONNECTIVITY c = NLM_CONNECTIVITY_DISCONNECTED;
@@ -52,13 +61,7 @@ Status ReadStatus() {
     if (nlm && FAILED(nlm->GetConnectivity(&c))) nlm.Reset(), c = NLM_CONNECTIVITY_DISCONNECTED; // the service restarted: a fresh one next poll
     s.online = (c & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0;
     ReadWifi(s);
-    SYSTEM_POWER_STATUS p{};
-    if (GetSystemPowerStatus(&p)) {
-        s.battery = p.BatteryFlag != 128 && p.BatteryFlag != 255; // 128: no battery, 255: unknown
-        s.percent = p.BatteryLifePercent <= 100 ? p.BatteryLifePercent : -1;
-        s.charging = p.ACLineStatus == 1;
-        s.saver = p.SystemStatusFlag == 1;
-    }
+    ReadPower(s);
     return s;
 }
 

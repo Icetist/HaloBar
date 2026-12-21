@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "faces_state.h"
 #include "glyphs.h"
 #include "setui.h"
 #include "widgets.h"
@@ -186,7 +187,9 @@ float Bar::WidgetRise() const {
     switch (wgKind) {
     case kWgGallery: return 0; // it lives in the dock's editor, over the wallpaper: the island doesn't grow for it
     case kWgWeather: return 214;
-    case kWgStats: return 176;
+    case kWgStats: return stats.gpu >= 0 ? kPcRise : kPcRise - kPcGpuH;
+    case kWgNet: return kNetRise;
+    case kWgBattery: return kBatRise;
     case kWgClip: return ClipRise();
     case kWgFiles:
     case kWgFolder: return kHead + 14 + (float)(std::max)(1, ((int)files.size() + kFileCols - 1) / kFileCols) * kFileRowH + 20;
@@ -196,7 +199,7 @@ float Bar::WidgetRise() const {
     case kWgCalendar: {
         SYSTEMTIME st;
         GetLocalTime(&st);
-        return list(cals.Day(st.wYear, st.wMonth, st.wDay).size()) + 10;
+        return list(Cals().Day(st.wYear, st.wMonth, st.wDay).size()) + 10;
     }
     case kWgClock: return 196;
     case kWgProgress: return 196;
@@ -232,14 +235,17 @@ void Bar::DrawWidgetPanel(const Theme& t, ID2D1Geometry* shape) {
     };
     bool closeOnRight = true;
     if (IsFace(wgKind)) {
+        bool ran = faces::state::WatchRunning();
         faces::Panel(ui, t, wgKind - kWgFaces, r, faceHost = FaceHost());
+        SyncBell(); // the countdown may have been started or stopped in it
+        if (ran != faces::state::WatchRunning()) FaceTick();
         closeOnRight = false; // a list's rows take the right click themselves
     }
     switch (wgKind) {
     case kWgWeather: {
         head(L"WEATHER");
         if (!wx.valid) {
-            c.Text(L"Finding the forecast…", Rect(r.left, r.top + 60, Width(r), 18), Weight::Regular, 13, t.textDim, Align::Center);
+            c.Text(Forecast().State() == sys::WxSvc::kCityMissing ? L"City not found. Try another in the dock's editor" : L"Finding the forecast…", Rect(r.left, r.top + 60, Width(r), 18), Weight::Regular, 13, t.textDim, Align::Center);
             break;
         }
         float y = r.top + 24;
@@ -275,25 +281,18 @@ void Bar::DrawWidgetPanel(const Theme& t, ID2D1Geometry* shape) {
         }
         break;
     }
-    case kWgStats: {
+    case kWgStats:
         head(L"THIS PC");
-        float y = r.top + 30;
-        auto bar = [&](const wchar_t* label, const std::wstring& value, double v) {
-            c.Text(label, Rect(r.left, y, 120, 16), Weight::Medium, 12.5f, t.text);
-            c.Text(value, Rect(r.left, y, Width(r), 16), Weight::Regular, 12, t.textDim, Align::Right);
-            D2D1_RECT_F lane = Rect(r.left, y + 22, Width(r), 6);
-            c.Fill(lane, 3, t.text.Alpha(0.1f));
-            c.Fill(Rect(lane.left, lane.top, (std::max)(6.0f, Width(lane) * anim::Clamp01((float)v)), 6), 3, v > 0.85 ? Color::Rgb(0xFF6B6B) : t.accentHi);
-            y += 42;
-        };
-        wchar_t buf[64];
-        swprintf_s(buf, L"%.0f%%  ·  %d threads", stats.cpu * 100, stats.threads);
-        bar(L"Processor", buf, stats.cpu);
-        swprintf_s(buf, L"%.1f of %.1f GB", stats.memUsedGb, stats.memTotalGb);
-        bar(L"Memory", buf, stats.mem);
-        if (stats.gpu >= 0) swprintf_s(buf, L"%.0f%%", stats.gpu * 100), bar(L"Graphics", buf, stats.gpu);
+        DrawPc(t, r);
         break;
-    }
+    case kWgNet:
+        head(L"NETWORK");
+        DrawNet(t, r);
+        break;
+    case kWgBattery:
+        head(L"BATTERY");
+        DrawBattery(t, r);
+        break;
     case kWgClip:
         DrawClip(t, r);
         closeOnRight = false;
@@ -302,14 +301,14 @@ void Bar::DrawWidgetPanel(const Theme& t, ID2D1Geometry* shape) {
     case kWgFolder: {
         static const wchar_t* const kNames[] = {L"DOCUMENTS", L"DESKTOP", L"PICTURES", L"MUSIC", L"VIDEOS"};
         head(wgKind == kWgFiles ? L"DOWNLOADS" : kNames[folderPick]);
-        if (LabelButton(t, Ui::Id("wg.files.open"), Rect(r.right - 96, r.top - 6, 96, 26), glyph::OpenNew, L"Open")) {
+        if (LabelButton(t, Ui::Id("wg.files.open"), Rect(r.right - 96, r.top - 6, 96, 26), glyph::OpenNew, L"Open") && !filesDir.empty()) { // empty only until the folder's first read lands
             std::wstring dir = filesDir;
             SetPanel(Panel::None);
             ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         }
         float y = r.top + kHead, gx = (r.left + r.right) / 2 - kFileCols * kFileCell / 2;
-        if (files.empty()) c.Text(L"Nothing in here yet", Rect(r.left, y + 20, Width(r), 18), Weight::Regular, 12.5f, t.textDim, Align::Center);
+        if (files.empty() && filesRead) c.Text(L"Nothing in here yet", Rect(r.left, y + 20, Width(r), 18), Weight::Regular, 12.5f, t.textDim, Align::Center);
         int open = -1, show = -1;
         for (size_t i = 0; i < files.size(); ++i) {
             FileRow& f = files[i];
@@ -338,7 +337,7 @@ void Bar::DrawWidgetPanel(const Theme& t, ID2D1Geometry* shape) {
     case kWgDrives: { // every drive: how full, open it, eject the removable ones
         head(L"DRIVES");
         float y = r.top + kHead;
-        if (drives.empty()) c.Text(L"No drives found", Rect(r.left, y + 6, Width(r), 18), Weight::Regular, 12.5f, t.textDim, Align::Center);
+        if (drives.empty()) c.Text(drivesBusy ? L"Reading your drives\u2026" : L"No drives found", Rect(r.left, y + 6, Width(r), 18), Weight::Regular, 12.5f, t.textDim, Align::Center);
         int open = -1, eject = -1;
         for (size_t i = 0; i < drives.size() && i < (size_t)kListRows; ++i, y += kRow) {
             const DriveRow& d = drives[i];
@@ -455,7 +454,7 @@ void Bar::DrawWidgetPanel(const Theme& t, ID2D1Geometry* shape) {
         head(L"TODAY");
         SYSTEMTIME st;
         GetLocalTime(&st);
-        std::vector<sys::cal::Event> today = cals.Day(st.wYear, st.wMonth, st.wDay);
+        std::vector<sys::cal::Event> today = Cals().Day(st.wYear, st.wMonth, st.wDay);
         float y = r.top + kHead;
         if (today.empty()) c.Text(L"Nothing on today", Rect(r.left, y + 6, Width(r), 18), Weight::Regular, 12.5f, t.textDim, Align::Center);
         for (size_t i = 0; i < today.size() && i < (size_t)kListRows; ++i, y += kRow) {
@@ -520,6 +519,43 @@ void Bar::DrawWidgetPanel(const Theme& t, ID2D1Geometry* shape) {
     rt->PopLayer();
 }
 
+void Bar::DrawCity(const Theme& t, const D2D1_RECT_F& box) {
+    constexpr float kClearW = 24, kGap = 4, kIconW = 26, kStateW = 66;
+    Canvas& c = ui.C();
+    std::wstring city = Forecast().City();
+    int state = Forecast().State();
+    D2D1_RECT_F f = box;
+    if (!city.empty() && !cityTyping) f.right -= kClearW + kGap; // room to clear it
+    const wchar_t* said = cityTyping ? L"" : state == sys::WxSvc::kCitySearching ? L"Searching…" : state == sys::WxSvc::kCityMissing ? L"Not found" : L"";
+    bool bad = !cityTyping && state == sys::WxSvc::kCityMissing;
+    Ui::Hit h = ui.Button(Ui::Id("gal.city"), f);
+    ui.Name(L"City", cityTyping ? draftCity : (city.empty() ? std::wstring(L"Automatic") : city) + (*said ? std::wstring(L", ") + said : L""));
+    c.Fill(f, 12, t.track.Alpha(0.6f));
+    c.Stroke(f, 12, bad ? Color::Rgb(0xFF6B6B) : cityTyping ? t.accent : h.hover ? t.text.Alpha(0.4f) : t.hairTop, 1);
+    c.Icon(glyph::Location, {f.left + 14, (f.top + f.bottom) / 2}, 14, cityTyping ? t.accentHi : t.textDim);
+    D2D1_RECT_F words = {f.left + kIconW, f.top, f.right - 10, f.bottom};
+    if (cityTyping) {
+        bool blink = Caret();
+        if (draftCity.empty()) c.Text(L"Paris, France, then Enter", Inset(words, 4, 0), Weight::Regular, 11.5f, t.textLow);
+        std::wstring shown = draftCity;
+        while (!shown.empty() && c.Measure(shown, Weight::Regular, 11.5f) > Width(words) - 6) shown.erase(0, 1); // longer than the field: its end is what's being typed
+        c.Text(shown + (blink ? L"│" : L""), words, Weight::Regular, 11.5f, t.text);
+    } else {
+        if (*said) {
+            c.Text(said, words, Weight::Regular, 11, bad ? Color::Rgb(0xFF6B6B) : t.textDim, Align::Right);
+            words.right -= kStateW;
+        }
+        c.Text(city.empty() ? std::wstring(L"Automatic, by IP address") : city, words, Weight::Medium, 11.5f, city.empty() ? t.textDim : t.text);
+    }
+    if (h.clicked && !cityTyping) {
+        cityTyping = true, draftCity = city;
+    } else if (!city.empty() && !cityTyping) {
+        bool clear = w::IconBtn(ui, t, Ui::Id("gal.city.x"), {box.right - kClearW / 2, (box.top + box.bottom) / 2}, kClearW, glyph::Close, 14);
+        ui.Name(L"Find the city automatically");
+        if (clear) SetCity({});
+    }
+}
+
 void Bar::DrawGallery(const Theme& t, const D2D1_RECT_F& r) {
     Canvas& c = ui.C();
     auto chip = [&](uint32_t id, const D2D1_RECT_F& b, const std::wstring& label, bool on, bool can = true) { // a pill choice
@@ -536,7 +572,7 @@ void Bar::DrawGallery(const Theme& t, const D2D1_RECT_F& r) {
         bool flip = false;
         setui::Toggle(ui, t, "gal.split", Rect(find.right + 10, r.top - 6, kSplitW, 26), L"Own widgets over apps", cfg.wgSplit != 0, flip);
         if (flip) {
-            if (!cfg.wgSplit && sys::ReadText(L"WidgetLayoutApps").empty()) wgSlotsOther = wgSlots, SaveSet(true); // first time: they start as the desktop's
+            if (!cfg.wgSplit && sys::ReadText(L"WidgetLayoutApps").empty()) wgSlotsOther = wgSlots, SaveSet(true), ShareSlots(); // first time: they start as the desktop's
             SetDock(&prefs::Settings::wgSplit, L"WidgetSplit", cfg.wgSplit ? 0 : 1);
         }
     }
@@ -553,7 +589,9 @@ void Bar::DrawGallery(const Theme& t, const D2D1_RECT_F& r) {
     float y = r.top + 26;
     D2D1_RECT_F sel = Rect(r.left - 6, y, Width(r) + 12, kSelH - 8);
     c.Fill(sel, 14, t.text.Alpha(0.05f));
-    if (wgSel >= 0 && wgSel < (int)wgSlots.size()) {
+    int picked = wgSel >= 0 && wgSel < (int)wgSlots.size() ? wgSlots[wgSel].kind : -1;
+    if ((focusTyping && picked != kWgFocus) || (cityTyping && !WxKind(picked))) StopTyping(); // another widget, or none: its field is gone
+    if (picked >= 0) {
         WgSlot& s = wgSlots[wgSel];
         const wg::Meta& m = wg::Info(s.kind);
         float x = sel.left + 12, cy = (sel.top + sel.bottom) / 2;
@@ -579,21 +617,35 @@ void Bar::DrawGallery(const Theme& t, const D2D1_RECT_F& r) {
                 ox += w + 5;
             }
         };
-        static const int kMins[] = {15, 25, 45, 60}, kGoals[] = {6, 8, 10, 12};
-        if (s.kind != kWgFocus) focusTyping = false, draftFocus.clear();
-        if (s.kind == kWgWeather) {
-            opt("gal.wx", {L"°C", L"°F"}, fahrenheit ? 1 : 0, [&](int i) { fahrenheit = i == 1, prefs::SaveNum(L"WgFahrenheit", i), Redraw(); });
+        static const int kGoals[] = {6, 8, 10, 12};
+        constexpr float kRemoveW = 92; // the button at the far end, with its margin
+        if (WxKind(s.kind)) {
+            const std::vector<std::wstring> units = {L"°C", L"°F"};
+            opt("gal.wx", units, fahrenheit ? 1 : 0, [&](int i) { // on every screen, as it's saved
+                prefs::SaveNum(L"WgFahrenheit", i);
+                for (Bar* b : Docks()) b->fahrenheit = i == 1, b->Redraw();
+            });
+            float fx = x;
+            for (const std::wstring& l : units) fx += TextW(l, Weight::Medium, 11.5f) + 23; // past the chips, as opt lays them
+            constexpr float kCityMinW = 120, kCityMaxW = 260;
+            DrawCity(t, Rect(fx, cy - 12, (std::clamp)(sel.right - kRemoveW - 12 - fx, kCityMinW, kCityMaxW), 24));
         } else if (s.kind == kWgFocus) {
-            int cur = -1; // none: a length that was typed
-            for (int i = 0; i < 4; ++i) cur = kMins[i] == focusMin ? i : cur;
-            std::vector<std::wstring> labels = {L"15m", L"25m", L"45m", L"60m"};
-            opt("gal.focus", labels, cur, [&](int i) { focusMin = kMins[i], focusTyping = false, draftFocus.clear(), prefs::SaveNum(L"WgFocusMin", focusMin), Redraw(); });
+            static const struct { int work, rest; } kPairs[] = {{25, 5}, {50, 10}, {90, 15}}; // minutes of focus, then of break
+            int cur = -1; // none: lengths that were typed
+            std::vector<std::wstring> labels;
+            for (int i = 0; i < (int)std::size(kPairs); ++i) {
+                labels.push_back(std::to_wstring(kPairs[i].work) + L"/" + std::to_wstring(kPairs[i].rest));
+                if (kPairs[i].work == focusMin && kPairs[i].rest == breakMin) cur = i;
+            }
+            opt("gal.focus", labels, cur, [&](int i) { SetFocusMins(kPairs[i].work, kPairs[i].rest); });
             float fx = x;
             for (const std::wstring& l : labels) fx += TextW(l, Weight::Medium, 11.5f) + 23; // past the chips: their width and gap, as opt lays them
             constexpr float kFocusFieldW = 120;
             D2D1_RECT_F box = Rect(fx, cy - 12, kFocusFieldW, 24);
             Ui::Hit fh = ui.Button(Ui::Id("gal.focus.field"), box);
-            bool bad = focusTyping && !draftFocus.empty() && !duration::Parse(draftFocus);
+            ui.Name(cur < 0 ? L"Focus " + std::to_wstring(focusMin) + L" minutes, break " + std::to_wstring(breakMin) : std::wstring(L"Custom focus and break length"));
+            int work = 0, rest = 0;
+            bool bad = focusTyping && !draftFocus.empty() && !FocusTyped(work, rest);
             c.Fill(box, 12, t.track.Alpha(0.6f));
             c.Stroke(box, 12, bad ? Color::Rgb(0xFF6B6B) : focusTyping ? t.accent : fh.hover ? t.text.Alpha(0.4f) : t.hairTop, 1);
             D2D1_RECT_F words = Inset(box, 10, 0);
@@ -601,26 +653,32 @@ void Bar::DrawGallery(const Theme& t, const D2D1_RECT_F& r) {
                 c.Text(draftFocus + ((int)(ui.Now() * 2) % 2 == 0 ? L"|" : L""), words, Weight::Regular, 11.5f, t.text);
                 ui.KeepAlive(); // the caret blinks
             } else {
-                c.Text(cur < 0 ? std::to_wstring(focusMin) + L"m" : std::wstring(L"Custom"), words, Weight::Medium, 11.5f, cur < 0 ? t.accentHi : t.textDim);
+                c.Text(cur < 0 ? std::to_wstring(focusMin) + L"/" + std::to_wstring(breakMin) : std::wstring(L"Custom"), words, Weight::Medium, 11.5f, cur < 0 ? t.accentHi : t.textDim);
             }
             if (fh.clicked && !focusTyping) focusTyping = true, draftFocus.clear();
         } else if (s.kind == kWgWater) {
             int cur = 1;
             for (int i = 0; i < 4; ++i) cur = kGoals[i] == waterGoal ? i : cur;
-            opt("gal.water", {L"6", L"8", L"10", L"12"}, cur, [&](int i) { waterGoal = kGoals[i], prefs::SaveNum(L"WgWaterGoal", waterGoal), Redraw(); });
+            opt("gal.water", {L"6", L"8", L"10", L"12"}, cur, [&](int i) {
+                prefs::SaveNum(L"WgWaterGoal", kGoals[i]);
+                for (Bar* b : Docks()) b->waterGoal = kGoals[i], b->Redraw();
+            });
         } else if (s.kind == kWgClip) {
             clip::Store& st = clip::History();
             opt("gal.clipview", {L"List", L"Grid"}, st.opt.view, [&](int i) { st.opt.view = i, st.SaveOptions(), Redraw(); });
             if (chip(Ui::Id("gal.clipmore"), Rect(x + 110, cy - 12, 100, 24), L"More options", false)) OpenClip(W / 2, true);
         } else if (s.kind == kWgFolder) {
-            opt("gal.folder", {L"Docs", L"Desktop", L"Pics", L"Music", L"Videos"}, folderPick, [&](int i) { folderPick = i, prefs::SaveNum(L"WgFolder", i), Redraw(); });
+            opt("gal.folder", {L"Docs", L"Desktop", L"Pics", L"Music", L"Videos"}, folderPick, [&](int i) {
+                prefs::SaveNum(L"WgFolder", i);
+                for (Bar* b : Docks()) b->folderPick = i, b->Redraw();
+            });
         } else if (IsFace(s.kind) && faces::WantsKeys(s.kind - kWgFaces)) {
             if (chip(Ui::Id("gal.faceset"), Rect(x, cy - 12, 70, 24), L"Set up", false)) {
                 OpenWidget(s.kind, W / 2);
                 return;
             }
         }
-        if (s.kind != kWgApps && chip(Ui::Id("gal.remove"), Rect(sel.right - 92, cy - 12, 80, 24), L"Remove", false)) {
+        if (s.kind != kWgApps && chip(Ui::Id("gal.remove"), Rect(sel.right - kRemoveW, cy - 12, 80, 24), L"Remove", false)) {
             wgSlots.erase(wgSlots.begin() + wgSel);
             wgSel = -1;
             SaveSlots();

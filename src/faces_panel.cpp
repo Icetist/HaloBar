@@ -74,6 +74,7 @@ const Setup kSetups[] = {
     {"clock.world", nullptr, {{"zones", L"Cities", false, L"London,New York,Tokyo"}}, L"Up to three of the world's big cities"},
     {"clock.worldone", nullptr, {{"zone.one", L"City", false, L"Tokyo"}}, L"One of the world's big cities"},
     {"time.timer", nullptr, {{"timer.min", L"Minutes", false, L"5"}}, nullptr},
+    {"files.websearch", nullptr, {{"search.url", L"Your own search address", false, L"https://example.com/search?q=%s"}}, L"%s is where your words go; a web address only"},
     {"list.water", nullptr, {{"water.goal", L"Glasses a day", false, L"8"}}, nullptr},
 };
 
@@ -100,6 +101,7 @@ std::vector<RowItem> rows; // what the panel lists, read once as it opens
 int editing = -1;
 std::wstring typed, draft;
 int panelKind = -1;
+int engineNow = 0; // the search engine picked, read as its panel opens and as it changes
 void (*resyncHost)(void*) = nullptr; // what the host gave the panel last: a new ticker is fetched from now on
 void* resyncCtx = nullptr;
 
@@ -161,6 +163,29 @@ void NextWallpaper() {
     SetWallpaper(rows[(size_t)at].path);
 }
 
+struct Engine {
+    const wchar_t* name;
+    const wchar_t* url; // %s: the words
+};
+constexpr Engine kEngines[] = {{L"DuckDuckGo", L"https://duckduckgo.com/?q=%s"}, {L"Google", L"https://www.google.com/search?q=%s"},
+                               {L"Bing", L"https://www.bing.com/search?q=%s"}, {L"Brave", L"https://search.brave.com/search?q=%s"},
+                               {L"Startpage", L"https://www.startpage.com/do/search?q=%s"}, {L"Ecosia", L"https://www.ecosia.org/search?q=%s"},
+                               {L"Kagi", L"https://kagi.com/search?q=%s"}};
+constexpr int kEngineOwn = (int)std::size(kEngines); // the last choice: the address typed below them
+constexpr int kEngineCols = 4, kEngineRows = (kEngineOwn + 1 + kEngineCols - 1) / kEngineCols;
+constexpr float kEngineH = 26, kEngineGap = 6;
+
+std::wstring OwnSearch() { // the address typed in, when it's a web one with a place for the words: anything else would be opened as a program
+    std::wstring u = feeds::Setting("search.url");
+    bool web = u.rfind(L"https://", 0) == 0 || u.rfind(L"http://", 0) == 0;
+    return web && u.find(L"%s") != std::wstring::npos ? u : L"";
+}
+
+int EngineNow() {
+    if (!OwnSearch().empty()) return kEngineOwn;
+    return (std::clamp)(_wtoi(feeds::Setting("search.engine").c_str()), 0, kEngineOwn - 1);
+}
+
 void Save(const Setup* s) {
     if (editing < 0 || !s || editing >= FieldCount(s)) return;
     const Field& f = s->fields[editing];
@@ -168,6 +193,8 @@ void Save(const Setup* s) {
         if (!typed.empty()) feeds::SetSecret(f.key, typed); // left empty: the saved key stays
     } else {
         feeds::SetSetting(f.key, typed);
+        if (!strcmp(f.key, "timer.min")) state::TimerLengthChanged();
+        if (!strcmp(f.key, "search.url")) engineNow = EngineNow();
     }
     Wipe(typed);
     if (resyncHost) resyncHost(resyncCtx); // a new ticker or league is wanted from now: the host asks for it
@@ -182,6 +209,7 @@ constexpr uint32_t kUp = 0x4ADE80, kDown = 0xFF6B6B, kUpPale = 0x15803D, kDownPa
 constexpr wchar_t kAmexTick[] = L"^XAX";
 float marketScroll = 0; // the markets list, scrolled
 int sportTab = 0, sportPick = 0; // the games or the leagues; the sport whose leagues are listed
+constexpr int kTimerMins[] = {1, 5, 10, 15, 25, 45, 60}; // the countdowns one press away
 constexpr float kEndRoom = 28; // a scrolled list goes this far past its last item: it comes clear of the card's rounded foot
 float gameScroll = 0, leagueScroll = 0, leagueH = 0; // the games and the leagues, scrolled; how tall the leagues ran last frame
 sports::Game openGame; // the game opened, kept fresh from the lists while it's in them
@@ -694,12 +722,13 @@ float DetailH(int kind) {
     if (key.rfind("sport.", 0) == 0) return kSportsH;
     if (key == "time.screen" || key == "time.timeline") return 86 + kMaxRows * kRow * 0.75f;
     if (key == "time.stopwatch") return 44 + n(state::WatchLaps().size());
-    if (key == "time.timer") return 44;
+    if (key == "time.timer") return 44 + 40;
     if (key == "list.notes") return 180;
     if (key == "list.habits") return n(state::Habits().size() + 1) + 8;
     if (key == "list.water") return 44;
     if (key == "sys.bright") return 40;
-    if (key == "files.commands" || key == "files.websearch") return kRow + 8;
+    if (key == "files.commands") return kRow + 8;
+    if (key == "files.websearch") return kRow + 8 + kEngineRows * (kEngineH + kEngineGap) + 4; // the field, then the engines
     if (key == "web.gmail") return n(feeds::Get("gmail").rows.size());
     if (key == "sys.drives" || key == "files.recent" || key == "files.shots" || key == "files.downloads" || key == "files.documents" || key == "files.wallpaper") return n(rows.size());
     return 0;
@@ -716,7 +745,10 @@ void SearchOrOpen(const std::wstring& what) {
         if (isalnum(c)) q += (wchar_t)c;
         else swprintf_s(b, L"%%%02X", c), q += b;
     }
-    Open(L"https://duckduckgo.com/?q=" + q);
+    int now = EngineNow();
+    std::wstring url = now == kEngineOwn ? OwnSearch() : kEngines[now].url;
+    size_t at = url.find(L"%s");
+    Open(url.substr(0, at) + q + url.substr(at + 2));
 }
 
 }
@@ -728,6 +760,7 @@ void OpenPanel(int kind) {
     draft = Is(kind, "list.notes") ? feeds::Setting("notes") : L"";
     rows.clear();
     std::string key = Info(kind).key;
+    if (key == "files.websearch") engineNow = EngineNow();
     if (key == "files.recent") ListFolder(Known(FOLDERID_Recent), false);
     else if (key == "files.shots") ListFolder(Known(FOLDERID_Pictures, L"\\Screenshots"), true);
     else if (key == "files.downloads") ListFolder(Known(FOLDERID_Downloads), false);
@@ -918,6 +951,16 @@ void Panel(Ui& ui, const Theme& t, int kind, const D2D1_RECT_F& r, const Host& h
         if (w::Chip(ui, t, Ui::Id("fc.timer.go"), Rect(r.left, y, 90, 28), state::TimerRunning() ? L"Pause" : L"Start", state::TimerRunning())) state::TimerToggle();
         if (w::Chip(ui, t, Ui::Id("fc.timer.reset"), Rect(r.left + 98, y, 90, 28), L"Reset", false)) state::TimerReset();
         y += 44;
+        constexpr int kMins = (int)std::size(kTimerMins);
+        constexpr float kGap = 6;
+        float cw = (Width(r) - (kMins - 1) * kGap) / kMins;
+        for (int i = 0; i < kMins; ++i) { // picks the length and starts it
+            int mins = kTimerMins[i];
+            bool go = w::Chip(ui, t, Ui::Id("fc.timer.min", i), Rect(r.left + i * (cw + kGap), y, cw, 28), std::to_wstring(mins) + L"m", state::TimerLength() == mins * 60.0);
+            ui.Name(L"Start " + std::to_wstring(mins) + (mins == 1 ? L" minute" : L" minutes"));
+            if (go) Wipe(typed), editing = -1, state::TimerStart(mins); // a length half typed below doesn't come back over it
+        }
+        y += 40;
     } else if (key == "time.stopwatch") {
         if (w::Chip(ui, t, Ui::Id("fc.sw.go"), Rect(r.left, y, 80, 28), state::WatchRunning() ? L"Pause" : L"Start", state::WatchRunning())) state::WatchToggle();
         if (w::Chip(ui, t, Ui::Id("fc.sw.lap"), Rect(r.left + 88, y, 80, 28), L"Lap", false)) state::WatchLap();
@@ -978,6 +1021,21 @@ void Panel(Ui& ui, const Theme& t, int kind, const D2D1_RECT_F& r, const Host& h
         typedRow(L"A program, a folder or a link, then Enter");
     } else if (key == "files.websearch") {
         typedRow(L"Search the web, or a folder path, then Enter");
+        float left = r.left - 6, cw = (Width(r) + 12 - (kEngineCols - 1) * kEngineGap) / kEngineCols; // as wide as the box above
+        int pick = -1;
+        for (int i = 0; i <= kEngineOwn; ++i) { // where it searches: a click picks one; your own goes to the address field under them
+            D2D1_RECT_F chip = Rect(left + (i % kEngineCols) * (cw + kEngineGap), y + (i / kEngineCols) * (kEngineH + kEngineGap), cw, kEngineH);
+            if (w::Chip(ui, t, Ui::Id("fc.engine", i), chip, i == kEngineOwn ? L"Your own" : kEngines[i].name, engineNow == i)) pick = i;
+        }
+        if (pick == kEngineOwn) {
+            if (editing < 0) editing = 0, typed = feeds::Setting("search.url");
+        } else if (pick >= 0) {
+            Wipe(typed), editing = -1; // an address half typed doesn't come back over it
+            feeds::SetSetting("search.engine", std::to_wstring(pick));
+            feeds::SetSetting("search.url", L""); // a picked one wins over a typed one
+            engineNow = pick;
+        }
+        y += kEngineRows * (kEngineH + kEngineGap) + 4;
     } else if (key == "web.gmail") {
         feeds::Series s = feeds::Get("gmail");
         for (size_t i = 0; i < s.rows.size() && i < (size_t)kMaxRows; ++i, y += kRow) c.Text(s.rows[i], Rect(r.left, y, Width(r), kRow), Weight::Regular, 12, t.text);

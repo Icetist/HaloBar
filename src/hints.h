@@ -8,7 +8,7 @@ namespace hints {
 
 enum Kind {
     kNone,
-    kAppsTheme, kWinKeys, kAdaptive, kTrayApps, kHoverPlay, kArtBg, kLauncher, kPills, kDate, k24h, kSplit, kSong, kDockLyrics, // the dock
+    kAppsTheme, kWinKeys, kAdaptive, kTrayApps, kHoverPlay, kArtBg, kLauncher, kPills, kDate, k24h, kSplit, kSong, kDockLyrics, kPlayerLyrics, // the dock
     kClipClean, kClipWipe, kClipTitles, kClipPause, kClipPass, kClipAdult, kClipPaste, kClipPlain, // the clipboard
     kA11yFollow, kA11yKeys, kA11yReader, kTourNext,
 };

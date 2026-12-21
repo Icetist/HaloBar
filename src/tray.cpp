@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <string_view>
 
 #include "prefs.h"
 #include "taskbar.h"
@@ -67,8 +68,32 @@ struct TrayData {
     NotifyData32 nid;
 };
 
+constexpr UINT_PTR kSaveTimer = 1; // on the tray's own window
+constexpr UINT kSaveMs = 3000, kSaveSlackMs = 1000; // a burst of icons at sign-in, one file write
+constexpr DWORD kExplorerMs = 1000; // the longest a hung explorer may hold the dock up
+
+constexpr UINT kTellFields = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE; // what a repeated update may carry and still be skipped: a balloon never is
 constexpr DWORD kV1Size = offsetof(NotifyData32, szTip) + 64 * sizeof(WCHAR); // the oldest apps: a 64 character tip, nothing after
 constexpr DWORD kGuidEnd = offsetof(NotifyData32, guidItem) + sizeof(GUID); // a smaller struct predates guids, whatever its flags claim
+
+std::wstring_view TipOf(const NotifyData32& n, DWORD cb) { return {n.szTip, wcsnlen(n.szTip, cb <= kV1Size ? 64 : 128)}; } // bounded: the tip may not be terminated
+
+bool Repeats(const TrayItem& it, const NotifyData32& n, DWORD cb) { // an update that says only what both we and explorer already have
+    if (n.uFlags & ~(kTellFields | NIF_GUID | NIF_SHOWTIP)) return false; // a balloon, or something newer than us
+    if ((n.uFlags & kTellFields & ~it.told) || ((n.uFlags ^ it.told) & NIF_SHOWTIP)) return false; // explorer hasn't taken these yet
+    if ((HWND)(ULONG_PTR)n.hWnd != it.owner || n.uID != it.id) return false;
+    if ((n.uFlags & NIF_MESSAGE) && n.uCallbackMessage != it.callback) return false;
+    if ((n.uFlags & NIF_ICON) && !(n.hIcon && it.icon && it.from == n.hIcon)) return false;
+    if ((n.uFlags & NIF_TIP) && TipOf(n, cb) != it.tip) return false;
+    return !(n.uFlags & NIF_STATE) || (n.dwStateMask == NIS_HIDDEN && it.hidden == ((n.dwState & NIS_HIDDEN) != 0)); // other state bits aren't kept here: passed on
+}
+
+UINT Matching(const TrayItem& it, const NotifyData32& n) { // the fields of an applied update that explorer's copy shares with ours once it takes them
+    UINT f = n.uFlags & (NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
+    if ((n.uFlags & NIF_ICON) && n.hIcon && it.from == n.hIcon) f |= NIF_ICON; // not when our copy of it failed
+    if ((n.uFlags & NIF_STATE) && (n.dwStateMask & NIS_HIDDEN)) f |= NIF_STATE;
+    return f;
+}
 
 uint64_t KeyOf(const TrayItem& it) {
     uint64_t h = 1469598103934665603ull; // fnv-1a over what identifies the icon
@@ -191,7 +216,18 @@ TrayHost::~TrayHost() {
     for (auto& it : items) Free(it);
 }
 
-void TrayHost::Save() const {
+void TrayHost::SaveSoon() {
+    if (unsaved) return; // not pushed back: an icon that keeps coming and going is written too
+    unsaved = SetCoalescableTimer(hwnd, kSaveTimer, kSaveMs, nullptr, kSaveSlackMs) != 0;
+    if (!unsaved) Save(); // no timer to be had: now, then
+}
+
+void TrayHost::SaveDue() {
+    if (unsaved) Save();
+}
+
+void TrayHost::Save() {
+    if (unsaved) KillTimer(hwnd, kSaveTimer), unsaved = false;
     std::wstring path = SavePath();
     if (path.empty()) return;
     Writer w;
@@ -261,6 +297,7 @@ void TrayHost::Free(TrayItem& it) {
 void TrayHost::Reassert() {
     if (!hwnd) return;
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // first in z order: FindWindow finds us, not explorer
+    if (!taskbar::Held()) return; // given back: pushed down now, it would sit under every window
     if (HWND ex = taskbar::ExplorerTray()) SetWindowPos(ex, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // and explorer's behind us
 }
 
@@ -296,6 +333,10 @@ LRESULT CALLBACK TrayHost::Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_NCCREATE) SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams); // the TrayHost passed to CreateWindowExW
     auto* self = (TrayHost*)GetWindowLongPtrW(h, GWLP_USERDATA);
     Census(m | 0x10000, wp ? 1 : 0); // the tray's own messages, told apart from the dock's
+    if (self && m == WM_TIMER && wp == kSaveTimer) {
+        self->Save();
+        return 0;
+    }
     if (self && m == WM_COPYDATA && lp) return self->OnCopy((HWND)wp, (const COPYDATASTRUCT*)lp);
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -303,7 +344,7 @@ LRESULT CALLBACK TrayHost::Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 LRESULT TrayHost::Forward(WPARAM wp, LPARAM lp) const {
     HWND ex = taskbar::ExplorerTray();
     DWORD_PTR r = 0;
-    if (!ex || !SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_NORMAL | SMTO_ABORTIFHUNG, 1000, &r)) return 0; // a hung explorer costs a second at most
+    if (!ex || !SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_NORMAL | SMTO_ABORTIFHUNG, kExplorerMs, &r)) return 0;
     return (LRESULT)r;
 }
 
@@ -315,9 +356,13 @@ LRESULT TrayHost::OnCopy(HWND from, const COPYDATASTRUCT* cds) {
     if (cds->dwData == kAppBarData) // the dock is the taskbar now; every other appbar call is explorer's
         if (LRESULT r = TaskbarPos(cds->lpData, cds->cbData)) return r;
     if (cds->dwData != kNotifyData) return Forward(wp, lp); // appbars and icon positions: explorer answers those
-    LRESULT mine = Notify(cds->lpData, cds->cbData);
-    Forward(wp, lp); // explorer keeps its copy of every icon
-    if (debug && cds->cbData >= sizeof(DWORD) * 2 + 4 * sizeof(DWORD)) LogNotify(cds->lpData, cds->cbData, mine);
+    Relay relay;
+    LRESULT mine = Notify(cds->lpData, cds->cbData, relay);
+    if (relay.needed && Forward(wp, lp) && relay.key) { // explorer keeps its copy of every icon
+        auto it = std::find_if(items.begin(), items.end(), [&](const TrayItem& i) { return i.key == relay.key; }); // looked up again: other apps' messages came in while explorer answered
+        if (it != items.end()) it->told |= relay.fields; // only what it took: a missed or refused update is passed on again when the app repeats it
+    }
+    if (debug && cds->cbData >= sizeof(DWORD) * 2 + 4 * sizeof(DWORD)) LogNotify(cds->lpData, cds->cbData, mine, relay.needed);
     return mine;
 }
 
@@ -369,15 +414,15 @@ bool TrayHost::IsSystemIcon(const GUID& g, HWND owner) { // explorer's volume, n
     return ok && name && !_wcsicmp(name + 1, L"explorer.exe"); // another app reusing the guid keeps its icon
 }
 
-void TrayHost::LogNotify(const void* data, DWORD size, LRESULT result) const { // temporary: every icon request and our answer, to see why an app's icon goes missing
+void TrayHost::LogNotify(const void* data, DWORD size, LRESULT result, bool sent) const { // temporary: every icon request and our answer, to see why an app's icon goes missing
     TrayData d{};
     memcpy(&d, data, (std::min)((size_t)size, sizeof(d)));
     DWORD pid = 0;
     GetWindowThreadProcessId((HWND)(ULONG_PTR)d.nid.hWnd, &pid);
-    wchar_t exe[MAX_PATH] = L"?", tmp[MAX_PATH], line[MAX_PATH + 96];
+    wchar_t exe[MAX_PATH] = L"?", tmp[MAX_PATH], line[MAX_PATH + 128];
     DWORD n = MAX_PATH;
     if (HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) QueryFullProcessImageNameW(pr, 0, exe, &n), CloseHandle(pr);
-    swprintf_s(line, L"%ls msg=%lu flags=0x%lx cb=%lu size=%lu sig=0x%lx -> %ld\r\n", exe, d.msg, d.nid.uFlags, d.nid.cbSize, size, d.sig, (long)result);
+    swprintf_s(line, L"%ls msg=%lu flags=0x%lx cb=%lu size=%lu sig=0x%lx -> %ld%ls\r\n", exe, d.msg, d.nid.uFlags, d.nid.cbSize, size, d.sig, (long)result, sent ? L"" : L" kept");
     GetTempPathW(MAX_PATH, tmp);
     HANDLE f = CreateFileW((std::wstring(tmp) + L"HaloBar-traylog.txt").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
@@ -386,7 +431,7 @@ void TrayHost::LogNotify(const void* data, DWORD size, LRESULT result) const { /
     CloseHandle(f);
 }
 
-LRESULT TrayHost::Notify(const void* data, DWORD size) {
+LRESULT TrayHost::Notify(const void* data, DWORD size, Relay& relay) {
     if (!data || size < offsetof(TrayData, nid) + offsetof(NotifyData32, szTip)) return FALSE; // too short to even name the icon
     TrayData d{}; // zeroed, so fields an old app didn't send read as unset
     memcpy(&d, data, (std::min)((size_t)size, sizeof(d)));
@@ -415,8 +460,8 @@ LRESULT TrayHost::Notify(const void* data, DWORD size) {
             }
         }
         if (n.uFlags & NIF_TIP) {
-            size_t len = wcsnlen(n.szTip, cb <= kV1Size ? 64 : 128); // bounded: the tip may not be terminated
-            if (it.tip.size() != len || it.tip.compare(0, len, n.szTip, len) != 0) it.tip.assign(n.szTip, len), moved = true;
+            std::wstring_view tip = TipOf(n, cb);
+            if (tip != it.tip) it.tip.assign(tip), moved = true;
         }
         if ((n.uFlags & NIF_STATE) && (n.dwStateMask & NIS_HIDDEN) && it.hidden != ((n.dwState & NIS_HIDDEN) != 0)) it.hidden = !it.hidden, moved = true;
         return moved;
@@ -425,28 +470,39 @@ LRESULT TrayHost::Notify(const void* data, DWORD size) {
     switch (d.msg) {
     case NIM_MODIFY:
         if (found != items.end()) {
-            if (!apply(*found)) return TRUE; // the same icon, tip and state sent again, as many apps do every second: nothing to wake the dock for
+            if (Repeats(*found, n, cb)) {
+                relay.needed = false; // no wait on explorer for what it already shows
+                return TRUE;
+            }
+            bool changed = apply(*found);
+            found->told &= ~(n.uFlags | NIF_SHOWTIP); // unknown until explorer answers
+            relay.key = found->key, relay.fields = Matching(*found, n);
+            if (!changed) return TRUE; // the same icon, tip and state sent again, as many apps do every second: nothing to wake the dock for
             break;
         }
         if (!(n.uFlags & NIF_ICON) || !n.hIcon) return FALSE; // nothing to show yet: apps answer this by adding it
         [[fallthrough]]; // an icon added before we took the tray, from an app that never heard our call: its next update brings it in
     case NIM_ADD: {
-        if (found != items.end()) return FALSE; // already there: the app will modify it instead
+        if (found != items.end()) {
+            found->told = 0; // a restarted explorer takes this one as new, with fields ours may not have: the next update goes through
+            return FALSE; // already there: the app will modify it instead
+        }
         TrayItem it;
         it.hasGuid = byGuid;
         if (byGuid) it.guid = n.guidItem;
         it.system = byGuid && IsSystemIcon(n.guidItem, owner); // kept, but never drawn: the bar has its own status glyphs
         apply(it);
         it.key = KeyOf(it);
+        relay.key = it.key, relay.fields = Matching(it, n);
         items.push_back(std::move(it));
-        Save(); // rare, and a crash must not lose how to reach this app
+        SaveSoon(); // not only at exit: a crash must not lose how to reach this app
         break;
     }
     case NIM_DELETE:
         if (found == items.end()) return FALSE;
         Free(*found);
         items.erase(found);
-        Save();
+        SaveSoon();
         break;
     case NIM_SETVERSION:
         if (found == items.end()) return FALSE;

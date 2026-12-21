@@ -86,7 +86,6 @@ constexpr float kTintDot = 9; // the tint's plain choices
 constexpr float kLineH = 34, kNoteH = 14, kSegRow = 32; // a switch line, a quiet note line, a segmented control with its gap
 constexpr float kHead = 30, kFoot = 10; // Box's title band above the rows, its padding below them
 constexpr float CardH(int lines, int notes, int segs = 0) { return kHead + lines * kLineH + notes * kNoteH + segs * kSegRow + kFoot; }
-constexpr float kAlertH = CardH(2, 2); // the alerts card: two switches, a note under each
 constexpr float kTourH = CardH(1, 0); // the tour card: its button and switch on one line
 constexpr float kAdvHeadH = 56; // the advanced section's bar, as island's
 bool advOpen = false; // folded each launch: the everyday settings come first
@@ -94,15 +93,20 @@ float advBodyH = 0; // the unfolded cards' height, as measured last frame
 constexpr float kAdvSlideLabelH = 14, kAdvSlideTrackH = 32; // a slider row in an advanced card: its label line, then the track's tall target
 constexpr float kAdvSlideRowH = kAdvSlideLabelH + kAdvSlideTrackH + 4;
 constexpr int kAdvSlideStep = 5; // percent per notch
-constexpr float kAccessSeg = 16 + 28 + 6, kAccessLeft = kAccessSeg + kLineH + kAdvSlideLabelH + kAdvSlideTrackH; // the accessibility card's left column
-constexpr float kAccessH = kHead + kAccessLeft + kFoot;
+constexpr float kAlertPlain = CardH(3, 3), kAlertBattery = kHead + 4 * kLineH + kAdvSlideRowH + kFoot; // the alerts card: two columns, the second the longer one with a battery
+constexpr float AlertH(bool battery) { return battery ? (std::max)(kAlertPlain, kAlertBattery) : kAlertPlain; }
+constexpr float kAccessSeg = 16 + 28 + 6, kAccessLeft = kAccessSeg + kLineH + kAdvSlideLabelH + kAdvSlideTrackH, kAccessRight = kAccessSeg + 2 * kLineH + 4 + 4 * kNoteH; // the accessibility card's two columns
+constexpr float kAccessH = kHead + (std::max)(kAccessLeft, kAccessRight) + kFoot;
 constexpr float kReportH = kHead + 38 + 3 * kNoteH + kFoot; // its buttons, then three notes
 constexpr wchar_t kIssues[] = L"https://github.com/Icetist/HaloBar/issues/new"; // never prefilled: a report only travels if the user pastes it
 constexpr double kCopiedSec = 2.5; // how long the button says what happened
 constexpr int kTextStep = 10; // percent, the text size slider
 constexpr float kColGap = 24; // between a wide card's two columns
-constexpr float kWideH = 64; // one row of buttons across
+constexpr float kAppH = CardH(3, 1); // halobar's own card: a row of buttons, the updates switch, the backup's buttons and a note
 constexpr float kMiniH = 70, kMiniDockH = 14, kCustomizeBtnH = 30; // the dock card: a strip of wallpaper with the dock on it, and its button
+constexpr float kFindH = 26, kFindW = 110, kFindWOpen = 232; // the search in the sheet's head: quiet until used, wider once it is
+constexpr float kFoundPad = 10; // a found card lands this far under the top
+constexpr double kFoundGiveUp = 1.5; // seconds: a card that never showed
 constexpr float kNotch = 60; // dips per wheel notch, as island's settings
 constexpr int kPresets[] = {0x5B8CFF, 0x9B7BFF, 0xFF6FAE, 0xFF6B6B, 0xFF9F43, 0xF5C542, 0x3DDC97, 0x2EC4D6}; // island's curated accents
 
@@ -236,16 +240,29 @@ void Bar::DrawSettings(const Theme& t, ID2D1Geometry* shape) {
     rt->PushLayer(D2D1::LayerParameters(pill, shape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr); // inside the island, fading in as it grows
     float w = (std::min)(kSetW, W - 24), x0 = W / 2 - w / 2, y0 = pill.top + CallH(); // laid out at full size, so nothing slides as it opens
     D2D1_RECT_F area = {x0 + kPad, y0 + kPad, x0 + w - kPad, y0 + kSetRise - 6};
+    findSeen = false;
     SetHero(t, {area.left, area.top, area.left + kHeroW, area.bottom});
+    Found(t, setsearch::Spot::Accent, {area.left - 6, area.top - 6, area.left + kHeroW + 2, area.bottom + 2});
     float gx = area.left + kHeroW + 14;
     c.Line({gx - 8, area.top + 8}, {gx - 8, area.bottom - 8}, t.text.Alpha(0.06f), 1); // a faint divider between the orb and the cards
     c.Text(L"Settings", Rect(gx + 4, area.top, 200, 20), Weight::Medium, 15, t.text);
+    float fw = ui.Smooth(Ui::Id("set.find.w"), hexFor == kTypeFind || !findText.empty() ? kFindWOpen : kFindW, 18);
+    SetFind(t, Rect(area.right - 34 - fw, area.top + 10 - kFindH / 2, fw, kFindH));
     if (w::IconBtn(ui, t, Ui::Id("set.close"), {area.right - 12, area.top + 10}, 28, glyph::Close, 17)) SetSettingsOpen(false);
 
     D2D1_RECT_F view = {gx, area.top + 30, area.right, area.bottom}; // what shows; the cards below it scroll into it
+    findText.empty() ? SetCards(t, view) : SetHits(t, view);
+    if (ui.RClick(pill) && Inside({x0, y0, x0 + w, rowTop}, input.mouse)) SetSettingsOpen(false); // right click closes, as island's sheets
+    rt->PopLayer();
+}
+
+void Bar::SetCards(const Theme& t, const D2D1_RECT_F& view) {
+    Canvas& c = ui.C();
+    ID2D1RenderTarget* rt = c.Target();
     float cw = (Width(view) - 2 * kCardGap) / 3;
-    float content = kTabsH + kThemeH + kInstH + kAlertH + kWideH + kTourH + kAdvHeadH + 6 * kCardGap; // the dock's own choices live in its editor
-    float advShown = advBodyH * ui.Smooth(Ui::Id("set.adv", 2), advOpen ? 1.0f : 0, 11); // the folded section's share, as it unfolds
+    float content = kTabsH + kThemeH + kInstH + AlertH(status.battery) + kAppH + kTourH + kAdvHeadH + 6 * kCardGap; // the dock's own choices live in its editor
+    if (findTo != setsearch::Spot::None && findAdv) advOpen = true; // it's folded away: opened first
+    float advK = ui.Smooth(Ui::Id("set.adv", 2), advOpen ? 1.0f : 0, 11), advShown = advBodyH * advK; // the folded section's share, as it unfolds
     content += advShown; // island's order: the instruments, then switch cards two across, then the wide ones
     float most = (std::max)(0.0f, content - Height(view));
     uint32_t sid = Ui::Id("set.scroll");
@@ -264,30 +281,44 @@ void Bar::DrawSettings(const Theme& t, ID2D1Geometry* shape) {
     rt->PushAxisAlignedClip(Inset(view, -4, 0), D2D1_ANTIALIAS_MODE_ALIASED);
     ui.List(true);
     float y = grid.top;
+    auto found = [&](setsearch::Spot s, float x, float wide, float h) { Found(t, s, Rect(x, y, wide, h)); }; // after each card: search's ring goes over it
     SetThemeTabs(t, Rect(grid.left, y, Width(grid), kTabsH));
+    found(setsearch::Spot::Tabs, grid.left, Width(grid), kTabsH);
     y += kTabsH + kCardGap;
     SetMaterial(t, Rect(grid.left, y, 2 * cw + kCardGap, kThemeH)); // materials need room for five swatches: two cells wide
     SetCustomize(t, Rect(grid.left + 2 * (cw + kCardGap), y, cw, kThemeH)); // its size, shape, body and what's in it: in its editor
+    found(setsearch::Spot::Theme, grid.left, 2 * cw + kCardGap, kThemeH), found(setsearch::Spot::Customize, grid.left + 2 * (cw + kCardGap), cw, kThemeH);
     y += kThemeH + kCardGap;
     SetPlace(t, Rect(grid.left, y, cw, kInstH)); // island's own trio: where it sits, on which screens
     SetScreens(t, Rect(grid.left + cw + kCardGap, y, cw, kInstH));
     SetRoom(t, Rect(grid.left + 2 * (cw + kCardGap), y, cw, kInstH));
+    found(setsearch::Spot::Position, grid.left, cw, kInstH), found(setsearch::Spot::Screens, grid.left + cw + kCardGap, cw, kInstH), found(setsearch::Spot::Room, grid.left + 2 * (cw + kCardGap), cw, kInstH);
     y += kInstH + kCardGap;
-    SetAlerts(t, Rect(grid.left, y, Width(grid), kAlertH));
-    y += kAlertH + kCardGap;
+    SetAlerts(t, Rect(grid.left, y, Width(grid), AlertH(status.battery)));
+    for (setsearch::Spot s : {setsearch::Spot::Alerts, setsearch::Spot::Battery}) found(s, grid.left, Width(grid), AlertH(status.battery)); // one card, found by either half
+    y += AlertH(status.battery) + kCardGap;
     SetAdvanced(t, Rect(grid.left, y, Width(grid), kAdvHeadH)); // a bar that unfolds its cards under it, just before halobar's own buttons
     y += kAdvHeadH + kCardGap + advShown;
-    SetApp(t, Rect(grid.left, y, Width(grid), kWideH));
-    y += kWideH + kCardGap;
+    SetApp(t, Rect(grid.left, y, Width(grid), kAppH));
+    found(setsearch::Spot::App, grid.left, Width(grid), kAppH);
+    y += kAppH + kCardGap;
     SetTour(t, Rect(grid.left, y, Width(grid), kTourH)); // play it now, and whether it plays at the next start
+    found(setsearch::Spot::Tour, grid.left, Width(grid), kTourH);
     ui.List(false);
     rt->PopAxisAlignedClip();
     if (masked) ui.Shift({-kAway.x, -kAway.y});
     input.mouse = mouse;
     float k = most > 0 ? scroll / most : 0, lane = Height(view) - 16, thumb = lane * Height(view) / (Height(view) + most); // a slim thumb at the right edge: there's more below
     c.Fill(Rect(view.right + 5, view.top + 8 + (lane - thumb) * k, 3, thumb), 1.5f, t.text.Alpha(0.10f + 0.12f * ui.Smooth(sid + 1, Inside(view, mouse) ? 1.0f : 0, 10)));
-    if (ui.RClick(pill) && Inside({x0, y0, x0 + w, rowTop}, input.mouse)) SetSettingsOpen(false); // right click closes, as island's sheets
-    rt->PopLayer();
+    if (findTo == setsearch::Spot::None) return;
+    if (findSeen && std::fabs(advK - (advOpen ? 1.0f : 0)) < 0.01f) { // the section has settled: the card is where it stays
+        if (findTo != setsearch::Spot::Accent) setScroll = (std::max)(0.0f, findR.top + scroll - view.top - kFoundPad); // eased there from the next frame, and kept to what there is to scroll
+        findLit = findTo, findLitAt = ui.Now();
+        findTo = setsearch::Spot::None;
+    } else if (ui.Now() - findAt > kFoundGiveUp) {
+        findTo = setsearch::Spot::None;
+    }
+    ui.Wake();
 }
 
 void Bar::SetHero(const Theme& t, const D2D1_RECT_F& r) { // the accent: a hue ring around a glowing orb, where it comes from, island's presets
@@ -303,7 +334,7 @@ void Bar::SetHero(const Theme& t, const D2D1_RECT_F& r) { // the accent: a hue r
     } else {
         D2D1_POINT_2F o = {hx, r.top + 84};
         const float R = 46, ringW = R * 0.17f;
-        bool own = cfg.accent == 1; // 1: the bar's own accent, not island's or the wallpaper's
+        bool own = cfg.accent == 1 && !cfg.accentWin; // the bar's own accent, not island's, the wallpaper's or windows'
         for (int i = 0; i < 36; ++i) { // rainbow ring, dimmed unless the bar picks its own accent
             float deg = i * 10.0f;
             c.Arc(o, R, Rad(deg - 90.5f), Rad(11), theme::Hsl(deg, 0.80f, 0.60f).Alpha(own ? 1.0f : 0.45f), ringW); // 11 degree arcs overlap a little, so no seams
@@ -319,13 +350,12 @@ void Bar::SetHero(const Theme& t, const D2D1_RECT_F& r) { // the accent: a hue r
         if (ringDrag && ui.IsActive(id) && input.down) { // the whole bar recolors live while you drag
             float hue = std::fmod(std::atan2(ms.y - o.y, ms.x - o.x) * 180 / kPi + 90 + 360, 360.0f);
             cfg.accentHex = ToHex(theme::Hsl(hue, 0.78f, 0.62f)); // the ring picks hue only; island's own saturation and lightness
-            cfg.accent = 1;
+            cfg.accent = 1, cfg.accentWin = 0;
             SyncLook();
         }
         if (ringDrag && input.released) { // written once on release, not every frame of the drag
             ringDrag = false;
-            prefs::SaveNum(L"AccentHex", cfg.accentHex);
-            prefs::SaveNum(L"Accent", 1);
+            KeepAccent(1, cfg.accentHex, false);
         }
         Seed cur = theme::FromCol(t.accent);
         c.Glow(o, R * 1.5f, R * 1.5f, t.accent.Alpha(0.24f));
@@ -333,11 +363,18 @@ void Bar::SetHero(const Theme& t, const D2D1_RECT_F& r) { // the accent: a hue r
         D2D1_POINT_2F k = {o.x + R * std::cos(Rad(cur.hue - 90)), o.y + R * std::sin(Rad(cur.hue - 90))}; // the knob sits at the current hue
         c.Dot(k, ringW * 0.75f + 3, t.text); // a rim in the text color, so it reads on any hue
         c.Dot(k, ringW * 0.75f, theme::Hsl(cur.hue, 0.80f, 0.60f));
-        static const wchar_t* const kNames[] = {L"Astraeus", L"Wallpaper", L"Custom"};
-        int skip = islandHere ? 0 : 1; // without island there's nothing to follow: wallpaper and custom only
-        int src = (std::max)(cfg.accent + 1, skip); // -1 follow island, 0 wallpaper, 1 custom; following a missing island looks like wallpaper
-        float segW = 64.0f * (3 - skip);
-        int v = Segmented(ui, t, "set.accent", Rect(hx - segW / 2, r.top + 146, segW, 24), kNames + skip, 3 - skip, src - skip);
+        enum { kFromIsland, kFromWall, kFromWindows, kFromHex, kSources };
+        static const wchar_t* const kNames[kSources] = {L"Astraeus", L"Wallpaper", L"Windows", L"Custom"};
+        int src = cfg.accent == 1 ? (cfg.accentWin ? kFromWindows : kFromHex) : cfg.accent == 0 || !islandHere ? kFromWall : kFromIsland; // following a missing island looks like wallpaper
+        int v = -1;
+        constexpr float kSegW = 64, kSrcW = 94, kSrcH = 26, kSrcGap = 4; // the custom look's chips, for size
+        if (!islandHere) { // nothing to follow: three, in one row
+            if (int seg = Segmented(ui, t, "set.accent", Rect(hx - 1.5f * kSegW, r.top + 146, 3 * kSegW, 24), kNames + 1, kSources - 1, src - 1); seg >= 0) v = seg + 1;
+        } else { // four don't fit the column side by side: two by two
+            for (int i = 0; i < kSources; ++i)
+                if (w::Chip(ui, t, Ui::Id("set.accent.src", i), Rect(hx + (i % 2 ? kSrcGap / 2 : -kSrcGap / 2 - kSrcW), r.top + 144 + (i / 2) * (kSrcH + kSrcGap), kSrcW, kSrcH), kNames[i], i == src) && i != src) v = i;
+        }
+        float presetY = r.top + (islandHere ? 220 : 190);
         D2D1_RECT_F orbText = {o.x - R, o.y - 9, o.x + R, o.y + 9};
         if (hexFor == 0) {
             std::wstring shown = L"#" + hexEdit;
@@ -350,22 +387,18 @@ void Bar::SetHero(const Theme& t, const D2D1_RECT_F& r) { // the accent: a hue r
             c.Text(own ? L"#" + HexText(cfg.accentHex) : std::wstring(kNames[src]), orbText, Weight::Medium, own ? 12.0f : 11.5f, t.onAccent, Align::Center); // your own color: its code, as astraeus shows it
         }
         if (v >= 0) {
-            v += skip;
-            if (v == 2 && cfg.accent != 1) cfg.accentHex = ToHex(t.accent), prefs::SaveNum(L"AccentHex", cfg.accentHex); // custom starts from what's showing
-            SetPref(cfg.accent, L"Accent", v - 1);
+            int shown = cfg.accent == 1 ? cfg.accentHex : ToHex(t.accent); // custom starts from what's showing
+            if (v == kFromHex) KeepAccent(1, shown, false);
+            else if (v == kFromWindows) KeepAccent(1, prefs::WinAccent(shown), true); // asked of windows after this frame, if nothing wore it yet
+            else KeepAccent(v == kFromIsland ? prefs::Settings::kFollow : 0, cfg.accentHex, false);
         }
         for (int i = 0; i < 8; ++i) { // one-tap accents
-            D2D1_POINT_2F p = {hx - 77 + i * 22, r.top + 190};
+            D2D1_POINT_2F p = {hx - 77 + i * 22, presetY};
             Ui::Hit h = ui.Button(Ui::Id("set.preset", i), {p.x - 10, p.y - 10, p.x + 10, p.y + 10});
-            bool on = cfg.accent == 1 && (cfg.accentHex & 0xFFFFFF) == kPresets[i];
+            bool on = own && (cfg.accentHex & 0xFFFFFF) == kPresets[i];
             if (on || h.hover) c.Ring(p, 10, t.text.Alpha(on ? 0.9f : 0.4f), 1.5f);
             c.Dot(p, 7, Color::Rgb((uint32_t)kPresets[i]));
-            if (h.clicked) {
-                cfg.accentHex = kPresets[i];
-                prefs::SaveNum(L"AccentHex", cfg.accentHex);
-                if (cfg.accent == 1) SyncLook(), Redraw(); // already custom: only the color changed
-                else SetPref(cfg.accent, L"Accent", 1); // switches to custom, which redraws on its own
-            }
+            if (h.clicked) KeepAccent(1, kPresets[i], false);
         }
     }
     D2D1_RECT_F btn = Rect(r.left + 14, r.bottom - 32, Width(r) - 28, 30); // pinned to the column's foot in both modes
@@ -425,7 +458,7 @@ void Bar::SetGlassRow(const Theme& t, const D2D1_RECT_F& r) {
         cfg.glassTint = ToHex(theme::Hsl(hue, kStripS, kStripL));
         SyncLook();
         Redraw();
-        if (input.released) prefs::SaveNum(L"GlassTint", cfg.glassTint), SampleShade(); // written once; the new rule looks behind the glass again
+        if (input.released) prefs::SaveNum(L"GlassTint", cfg.glassTint), SampleShade(), ShareSettings(); // written once; the new rule looks behind the glass again
     }
     if (cfg.glassTint >= 0 && cfg.glassTint != 0xFFFFFF) { // the knob, at the tint's hue
         Seed cur = theme::FromCol(Color::Rgb((uint32_t)cfg.glassTint));
@@ -500,10 +533,7 @@ void Bar::SetMaterial(const Theme& t, const D2D1_RECT_F& r) { // island's materi
         if (on > 0.01f || hov > 0.01f) c.Stroke(Inset(q, -3, -3), 8, t.accent.Alpha((std::max)(on, 0.5f * hov)), 2); // a halo outside the swatch, hover at half strength
         c.Text(kNames[i], Rect(q.left - 4, q.bottom + 3, sw + 8, 14), Weight::Medium, 11, t.textDim.Mix(t.text, on), Align::Center);
         if (!h.clicked) continue;
-        if (pick == 3 && cfg.accent != 1) { // the wheel starts from the accent you're looking at
-            cfg.accentHex = ToHex(t.accent), cfg.accent = 1;
-            prefs::SaveNum(L"AccentHex", cfg.accentHex), prefs::SaveNum(L"Accent", 1);
-        }
+        if (pick == 3 && (cfg.accent != 1 || cfg.accentWin)) KeepAccent(1, cfg.accentWin ? cfg.accentHex : ToHex(t.accent), false); // the wheel starts from the accent you're looking at, its own from here on
         SetPref(cfg.look, L"Look", pick); // into or out of glass happens after this frame
     }
     if (rowOpen > 0.01f) { // uncovered as the swatches shrink, never over them
@@ -531,9 +561,9 @@ void Bar::SetMaterial(const Theme& t, const D2D1_RECT_F& r) { // island's materi
     if (Inside(row, input.mouse)) slideHot = true;
     if (w::Slide(ui, t, id, row, v, lk)) {
         field = lo + (int)(v * (100 - lo) + 0.5f), Redraw(); // live
-        if (!ui.IsActive(id)) prefs::SaveNum(ownGlass ? L"GlassBlur" : L"Opacity", field); // a wheel notch: kept at once
+        if (!ui.IsActive(id)) prefs::SaveNum(ownGlass ? L"GlassBlur" : L"Opacity", field), ShareSettings(); // a wheel notch: kept at once
     }
-    if (ui.IsActive(id) && input.released) prefs::SaveNum(ownGlass ? L"GlassBlur" : L"Opacity", field); // a drag: saved once, on release; astraeus following the bar picks it up
+    if (ui.IsActive(id) && input.released) prefs::SaveNum(ownGlass ? L"GlassBlur" : L"Opacity", field), ShareSettings(); // a drag: saved once, on release; astraeus following the bar picks it up
 }
 
 void Bar::SetRoom(const Theme& t, const D2D1_RECT_F& r) { // the dock: always there with its strip kept free, or out of the way under windows
@@ -565,13 +595,15 @@ void Bar::SetMods(const Theme& t, const D2D1_RECT_F& r) { // a chip per status m
     float x = in.left, y = in.top + 2;
     constexpr float kChipH = 24, kChipGap = 6;
     int flip = -1;
-    for (int m = kModTray; m < kModCount; ++m) { // workspaces and the app's title lived in the top bar
+    for (int m = 0; m < kModCount; ++m) {
+        if (m == kModTitle) continue; // the app's title lived in the top bar
         float w = TextW(kNames[m], Weight::Medium, 11.5f) + 26;
         if (x + w > in.right) x = in.left, y += kChipH + kChipGap; // wraps onto the next row
         D2D1_RECT_F chip = Rect(x, y, w, kChipH);
         x += w + kChipGap;
         uint32_t id = Ui::Id("set.mod", m);
         Ui::Hit h = ui.Button(id, chip);
+        ui.Mark(Ui::Role::Toggle, Shows(m));
         float on = ui.Smooth(id + 10, Shows(m) ? 1.0f : 0, 16), hov = ui.Smooth(id + 20, h.hover ? 1.0f : 0, 16);
         c.Fill(chip, kChipH / 2, t.track.Alpha(0.55f).Mix(t.accent.Alpha(0.85f), on));
         if (hov > 0.01f) c.Fill(chip, kChipH / 2, t.text.Alpha(0.08f * hov));
@@ -601,16 +633,33 @@ void Bar::SetCustomize(const Theme& t, const D2D1_RECT_F& r) { // the dock's siz
 void Bar::SetApp(const Theme& t, const D2D1_RECT_F& r) { // halobar itself: its version and updates, and stepping aside for windows' own taskbar
     Canvas& c = ui.C();
     D2D1_RECT_F in = Box(c, t, r, L"HaloBar");
-    float cy = (in.top + in.bottom) / 2;
+    constexpr float kBtnH = 30, kBtnGap = 8;
+    float cy = in.top + kBtnH / 2;
     float backW = TextW(L"Go back to Windows taskbar", Weight::Medium, 11.5f) + 48;
-    D2D1_RECT_F upd = Rect(in.left, cy - 15, TextW(L"Check for updates", Weight::Medium, 11.5f) + 48, 30), back = Rect(in.right - backW, cy - 15, backW, 30); // both sized to their words: the note between them keeps room for "up to date"
+    D2D1_RECT_F upd = Rect(in.left, cy - 15, TextW(L"Check for updates", Weight::Medium, 11.5f) + 48, 30), back = Rect(in.right - backW, cy - 15, backW, 30); // both sized to their words: the version and the last answer stand between them
     if (LabelButton(t, Ui::Id("set.update"), upd, glyph::Refresh, L"Check for updates")) updateNote = L"checking…", updater.Check(hwnd, WM_APP_UPDATE, true);
-    std::wstring note = L"v" APP_VER_W + (updateNote.empty() ? std::wstring() : L"  ·  " + updateNote);
-    c.Text(note, Rect(upd.right + 12, in.top, back.left - upd.right - 24, Height(in)), Weight::Regular, 11.5f, t.textDim);
+    D2D1_RECT_F mid = {upd.right + 4, upd.top, back.left - 4, upd.bottom};
+    c.Text(L"v" APP_VER_W, updateNote.empty() ? mid : Rect(mid.left, mid.top, Width(mid), kBtnH / 2), Weight::Regular, 11.5f, t.textDim, Align::Center);
+    if (!updateNote.empty()) c.Text(updateNote, Rect(mid.left, mid.top + kBtnH / 2, Width(mid), kBtnH / 2), Weight::Light, 10.5f, t.textDim, Align::Center); // a line of its own: "couldn't reach github" needs the width
     if (LabelButton(t, Ui::Id("set.windows"), back, glyph::Desktop, L"Go back to Windows taskbar")) { // halobar rests in the tray; its dashboard brings it back
         prefs::SaveNum(L"WindowsBar", 1);
         PostQuitMessage(3);
     }
+    bool flip = false;
+    Toggle(ui, t, "set.autoupdate", Rect(in.left, in.top + kLineH, Width(in), kLineH), L"Update automatically", cfg.autoUpdate != 0, flip); // off: only the button above looks
+    if (flip) SetDock(&prefs::Settings::autoUpdate, prefs::kAutoUpdate, cfg.autoUpdate ? 0 : 1); // the main dock's timer reads it
+    struct Act {
+        const char* id;
+        int glyph;
+        const wchar_t* label;
+        WPARAM what;
+    };
+    static const Act kActs[] = {{"set.export", glyph::Up, L"Export settings", kBackupExport}, {"set.import", glyph::Down, L"Import settings", kBackupImport}, {"set.reset", glyph::Refresh, L"Reset settings", kBackupReset}};
+    constexpr int kActCount = sizeof(kActs) / sizeof(kActs[0]);
+    float bw = (Width(in) - (kActCount - 1) * kBtnGap) / kActCount, by = in.top + 2 * kLineH;
+    for (int i = 0; i < kActCount; ++i)
+        if (LabelButton(t, Ui::Id(kActs[i].id), Rect(in.left + i * (bw + kBtnGap), by, bw, kBtnH), kActs[i].glyph, kActs[i].label)) PostMessageW(hwnd, WM_APP_BACKUP, kActs[i].what, 0);
+    Note(c, t, in, by + kLineH, backupNote.empty() ? L"The file leaves out your city, widget keys and notes" : backupNote.c_str());
 }
 
 void Bar::SetAdvanced(const Theme& t, const D2D1_RECT_F& head) { // island's advanced section: a bar, and under it a card per part, each only while that part is in use
@@ -638,8 +687,8 @@ void Bar::SetAdvanced(const Theme& t, const D2D1_RECT_F& head) { // island's adv
 
     clip::Store& st = clip::History();
     clip::Options& o2 = st.opt; // the clipboard's own switches, here as well as in its panel
-    bool player = cfg.song != 0, clipUsed = false;
-    for (Bar* b : Docks()) player = player || b->HasWg(kWgMedia), clipUsed = clipUsed || b->HasWg(kWgClip);
+    bool player = cfg.song != 0 || AnyDockHas(kWgMedia), clipUsed = AnyDockHas(kWgClip); // search asks the same
+    constexpr int kAdvLines = 4; // the most switches a card holds
     struct AdvLine {
         const char* id;
         const wchar_t* label;
@@ -648,13 +697,13 @@ void Bar::SetAdvanced(const Theme& t, const D2D1_RECT_F& head) { // island's adv
     struct AdvCard {
         const wchar_t* title;
         bool shown;
-        AdvLine lines[3];
+        AdvLine lines[kAdvLines];
         int n;
         int sliders = 0; // slider rows under the switches
     };
     const AdvCard cards[] = {
         {L"Dock", true, {{"set.winkeys", L"Win + number opens apps", cfg.winKeys != 0}, {"set.adaptive", L"Full width over maximized", cfg.adaptive != 0}, {"set.trayapps", L"Tray apps in the dock", cfg.trayApps != 0}}, 3},
-        {L"Player", player, {{"set.hoverplay", L"Open the player on hover", cfg.hoverPlay != 0}, {"set.artbg", L"Album art background", artBg}, {"set.docklyrics", L"Lyrics in the dock", cfg.dockLyrics != 0}}, 3, 2}, // shared with astraeus, its two sliders too
+        {L"Player", player, {{"set.hoverplay", L"Open the player on hover", cfg.hoverPlay != 0}, {"set.artbg", L"Album art background", artBg}, {"set.docklyrics", L"Lyrics in the dock", cfg.dockLyrics != 0}, {"set.playerlyrics", L"Lyrics in the player", cfg.playerLyrics != 0}}, 4, 2}, // shared with astraeus, its two sliders too
         {L"Clipboard", clipUsed, {{"set.clipclean", L"Clean tracking from links", o2.clean != 0}, {"set.clipwipe", L"Clear clips on restart", o2.wipe != 0}, {"set.cliptitles", L"Fetch link titles online", o2.titles != 0}}, 3},
     };
     constexpr int kPlayerCard = 1;
@@ -680,16 +729,17 @@ void Bar::SetAdvanced(const Theme& t, const D2D1_RECT_F& head) { // island's adv
         if (save) prefs::SaveShared(key, this->*field); // astraeus hears it and follows
     };
     constexpr int kCards = sizeof(cards) / sizeof(cards[0]);
+    constexpr setsearch::Spot kSpots[kCards] = {setsearch::Spot::Keys, setsearch::Spot::Player, setsearch::Spot::Clips};
     float top = head.bottom + kCardGap, half = (Width(head) - kCardGap) / 2, y = top - (1 - open) * 24; // rises into place as it unfolds
     c.PushClip({head.left - 4, top - 4, head.right + 4, top + advBodyH * open});
-    bool flip[kCards][3] = {};
+    bool flip[kCards][kAdvLines] = {};
     int col = 0;
     float rowH = 0;
     for (int i = 0; i < kCards; ++i) {
         const AdvCard& cd = cards[i];
         if (!cd.shown) continue; // that part isn't in the dock: nothing of it here
         float h2 = CardH(cd.n, 0) + cd.sliders * kAdvSlideRowH;
-        D2D1_RECT_F in = Box(c, t, Rect(head.left + col * (half + kCardGap), y, half, h2), cd.title);
+        D2D1_RECT_F place = Rect(head.left + col * (half + kCardGap), y, half, h2), in = Box(c, t, place, cd.title);
         for (int k = 0; k < cd.n; ++k) {
             bool f = false;
             if (open > 0.99f) Toggle(ui, t, cd.lines[k].id, Rect(in.left, in.top + k * kLineH, Width(in), kLineH), cd.lines[k].label, cd.lines[k].on, f);
@@ -702,14 +752,17 @@ void Bar::SetAdvanced(const Theme& t, const D2D1_RECT_F& head) { // island's adv
             else c.Text(L"Visualizer opacity: album art off", Rect(in.left, sy, Width(in), kAdvSlideLabelH), Weight::Light, 10.5f, t.textDim); // it only sits over the art
             slider(in, sy + kAdvSlideRowH, "set.vizgain", L"Visualizer sensitivity", &Bar::vizGain, prefs::kVizGainMin, prefs::kVizGainMax, prefs::kVizGain);
         }
+        Found(t, kSpots[i], place);
         rowH = (std::max)(rowH, h2);
         if (++col == 2) y += rowH + kCardGap, col = 0, rowH = 0;
     }
     if (col) y += rowH + kCardGap;
     ui.Block(open <= 0.99f); // unfolding: nothing to catch a stray click
     SetAccessCard(t, Rect(head.left, y, Width(head), kAccessH));
+    Found(t, setsearch::Spot::Access, Rect(head.left, y, Width(head), kAccessH));
     y += kAccessH + kCardGap;
     SetReport(t, Rect(head.left, y, Width(head), kReportH));
+    Found(t, setsearch::Spot::Report, Rect(head.left, y, Width(head), kReportH));
     y += kReportH + kCardGap;
     ui.Block(false);
     c.PopClip();
@@ -726,6 +779,10 @@ void Bar::SetAdvanced(const Theme& t, const D2D1_RECT_F& head) { // island's adv
     if (flip[1][2]) {
         SetPref(cfg.dockLyrics, L"DockLyrics", cfg.dockLyrics ? 0 : 1);
         for (Bar* b : Docks()) b->cfg.dockLyrics = cfg.dockLyrics, b->SyncLyrics(); // every screen now, not at the next watch
+    }
+    if (flip[1][3]) {
+        SetPref(cfg.playerLyrics, L"PlayerLyrics", cfg.playerLyrics ? 0 : 1);
+        for (Bar* b : Docks()) b->cfg.playerLyrics = cfg.playerLyrics, b->SyncLyrics();
     }
     if (flip[2][0]) o2.clean ^= 1;
     if (flip[2][1]) o2.wipe ^= 1;
@@ -763,7 +820,11 @@ void Bar::SetAccessCard(const Theme& t, const D2D1_RECT_F& r) { // for eyes that
         SetAccess(&prefs::Settings::a11yText, L"A11yText", textDrag);
         textDrag = -1;
     }
-    y = right.top;
+    c.Text(L"Reduce motion", Rect(right.left, right.top, colW, 16), Weight::Regular, 11.5f, t.text);
+    const wchar_t* const kMotions[] = {islandHere ? L"With Astraeus" : L"With Windows", L"On", L"Off"};
+    constexpr int kMotionVals[] = {prefs::Settings::kFollow, 1, 0};
+    int motion = Segmented(ui, t, "set.a11y.motion", Rect(right.left, right.top + 16, colW, 28), kMotions, 3, cfg.reduceMotion < 0 ? 0 : cfg.reduceMotion ? 1 : 2);
+    y = right.top + kAccessSeg;
     Toggle(ui, t, "set.a11y.keys", Rect(right.left, y, colW, kLineH), L"Keyboard navigation", cfg.a11yKeys != 0, keys);
     y += kLineH;
     Toggle(ui, t, "set.a11y.reader", Rect(right.left, y, colW, kLineH), L"Screen reader support", cfg.a11yReader != 0, reader);
@@ -772,6 +833,10 @@ void Bar::SetAccessCard(const Theme& t, const D2D1_RECT_F& r) { // for eyes that
     Note(c, t, right, y + kNoteH, L"Tab moves, Enter presses");
     Note(c, t, right, y + 2 * kNoteH, L"Arrows adjust, Esc steps back");
     Note(c, t, right, y + 3 * kNoteH, L"For Narrator, NVDA and JAWS");
+    if (motion >= 0) {
+        SetAccess(&prefs::Settings::reduceMotion, L"ReduceMotion", kMotionVals[motion]);
+        for (Bar* b : Docks()) b->SyncLook(); // it reaches the docks with the look
+    }
     if (follow) SetAccess(&prefs::Settings::a11yFollow, L"A11yFollowText", cfg.a11yFollow ? 0 : 1);
     if (keys) SetAccess(&prefs::Settings::a11yKeys, L"A11yKeys", cfg.a11yKeys ? 0 : 1);
     if (reader) SetAccess(&prefs::Settings::a11yReader, L"A11yReader", cfg.a11yReader ? 0 : 1);
@@ -917,7 +982,9 @@ void Bar::SetPlace(const Theme& t, const D2D1_RECT_F& shell) { // island's posit
 
 void Bar::SetAlerts(const Theme& t, const D2D1_RECT_F& r) { // the song in the dock moved to its editor, beside the other widgets
     Canvas& c = ui.C();
-    D2D1_RECT_F in = Box(c, t, r, L"Alerts");
+    D2D1_RECT_F all = Box(c, t, r, L"Alerts");
+    float colW = (Width(all) - kColGap) / 2;
+    D2D1_RECT_F in = {all.left, all.top, all.left + colW, all.bottom}, right = {all.right - colW, all.top, all.right, all.bottom}; // who shows them, and what else does besides notifications
     bool p = false;
     Toggle(ui, t, "set.pills", Rect(in.left, in.top, Width(in), kLineH), L"Alert pills", cfg.pills != 0, p); // off: windows' own banners
     Note(c, t, in, in.top + kLineH, L"Off: Windows' own banners");
@@ -925,8 +992,51 @@ void Bar::SetAlerts(const Theme& t, const D2D1_RECT_F& r) { // the song in the d
     float y = in.top + kLineH + kNoteH;
     Toggle(ui, t, "set.pillsown", Rect(in.left, y, Width(in), kLineH), L"Keep them on HaloBar", cfg.pillsOwn != 0, own); // astraeus reads it and leaves the pills to us
     Note(c, t, in, y + kLineH, L"Off: Astraeus shows them while it runs");
+    bool hud = false;
+    y += kLineH + kNoteH;
+    Toggle(ui, t, "set.hud", Rect(in.left, y, Width(in), kLineH), L"Volume and brightness pill", cfg.hud != 0, hud); // the volume keys come to us with it
+    Note(c, t, in, y + kLineH, cfg.hud ? L"Windows still shows its own for brightness" : L"Off: Windows' own volume popup");
+    if (hud) SetLive(&prefs::Settings::hud, L"Hud", cfg.hud ? 0 : 1);
     if (p) SetPref(cfg.pills, L"Pills", cfg.pills ? 0 : 1);
     if (own) SetPref(cfg.pillsOwn, L"PillsOwn", cfg.pillsOwn ? 0 : 1);
+    if (p || own) { // the main dock shows them, whichever screen's settings this is
+        for (Bar* b : Docks()) b->cfg.pills = cfg.pills, b->cfg.pillsOwn = cfg.pillsOwn;
+        if (p && lead) lead->Banners(lead->Hush());
+    }
+
+    using S = prefs::Settings;
+    bool meet = false, use = false, down = false, power = false;
+    auto line = [&](int i) { return Rect(right.left, right.top + i * kLineH, colW, kLineH); };
+    Toggle(ui, t, "set.meet", line(0), L"Meeting reminders", cfg.meetPill != 0, meet); // from the calendars connected here or in astraeus
+    Toggle(ui, t, "set.inuse", line(1), L"Mic and camera in use", cfg.inUsePill != 0, use);
+    Toggle(ui, t, "set.downloads", line(2), L"Finished downloads", cfg.downloadPill != 0, down);
+    if (meet) SetLive(&S::meetPill, L"MeetPill", cfg.meetPill ? 0 : 1);
+    if (use) SetLive(&S::inUsePill, L"InUsePill", cfg.inUsePill ? 0 : 1);
+    if (down) SetLive(&S::downloadPill, L"DownloadPill", cfg.downloadPill ? 0 : 1);
+    if (!status.battery) return; // nothing to say about one
+    Toggle(ui, t, "set.power", line(3), L"Charging and low battery", cfg.powerPills != 0, power);
+    if (power) SetLive(&S::powerPills, L"PowerPills", cfg.powerPills ? 0 : 1);
+    float sy = right.top + 4 * kLineH + 2;
+    if (!cfg.powerPills) return c.Text(L"Low battery level: alerts off", Rect(right.left, sy, colW, kAdvSlideLabelH), Weight::Light, 10.5f, t.textDim);
+    c.Text(L"Low battery level", Rect(right.left, sy, colW - 60, kAdvSlideLabelH), Weight::Regular, 11.5f, t.text);
+    c.Text(std::to_wstring(cfg.batLow) + L"%", Rect(right.right - 60, sy - 1, 60, kAdvSlideLabelH + 2), Weight::Semi, 12, t.accentHi, Align::Right);
+    D2D1_RECT_F row = Rect(right.left - 4, sy + kAdvSlideLabelH, colW + 8, kAdvSlideTrackH);
+    constexpr float kSpan = (float)(S::kBatLowMax - S::kBatLowMin);
+    float v = (cfg.batLow - S::kBatLowMin) / kSpan;
+    w::SlideLook lk;
+    lk.bubble = std::to_wstring(cfg.batLow) + L"%";
+    lk.step = kAdvSlideStep / kSpan;
+    uint32_t sid = Ui::Id("set.batlow");
+    if (Inside(row, input.mouse)) slideHot = true; // the wheel steps the slider, not the sheet
+    bool save = false;
+    if (w::Slide(ui, t, sid, row, v, lk)) {
+        int level = S::kBatLowMin + (int)std::lround(v * kSpan / kAdvSlideStep) * kAdvSlideStep;
+        for (Bar* b : Docks()) b->cfg.batLow = level;
+        if (!ui.IsActive(sid)) save = true; // a wheel notch or a key: no release to wait for
+        Redraw();
+    }
+    if (ui.IsActive(sid) && input.released) save = true;
+    if (save) prefs::SaveNum(L"BatteryLow", cfg.batLow);
 }
 
 void Bar::SetClock(const Theme& t, const D2D1_RECT_F& r) {
@@ -945,10 +1055,14 @@ void Bar::SetClock(const Theme& t, const D2D1_RECT_F& r) {
 void Bar::BeginHex(int which, int hex) {
     if (hexFor == which) return;
     if (hexFor >= 0) EndHex(true);
+    hexEdit = HexText(hex);
+    TakeTyping(which);
+}
+
+void Bar::TakeTyping(int what) {
     HWND front = GetForegroundWindow();
     hexBack = front != hwnd ? front : nullptr;
-    hexFor = which;
-    hexEdit = HexText(hex);
+    hexFor = what;
     SetForegroundWindow(hwnd); // typing needs the keyboard; it goes back when the field closes
     SetFocus(hwnd);
     Redraw();
@@ -958,7 +1072,7 @@ void Bar::EndHex(bool keep) {
     if (hexFor < 0) return;
     int which = hexFor, rgb = 0;
     hexFor = -1;
-    if (keep && ParseHex(hexEdit, rgb)) StoreWheel(which, rgb, true);
+    if (keep && which != kTypeFind && ParseHex(hexEdit, rgb)) StoreWheel(which, rgb, true);
     if (hexBack && IsWindow(hexBack) && GetForegroundWindow() == hwnd) SetForegroundWindow(hexBack);
     hexBack = nullptr;
     Redraw();
@@ -968,6 +1082,7 @@ void Bar::HexChar(wchar_t ch) {
     constexpr wchar_t kPaste = 0x16; // ctrl+v, as a character
     constexpr size_t kHexLen = 6;
     int rgb = 0;
+    if (hexFor == kTypeFind) return FindChar(ch);
     if (ch == VK_RETURN) return EndHex(true);
     if (ch == VK_ESCAPE) return EndHex(false);
     if (ch == VK_BACK) {
@@ -981,13 +1096,22 @@ void Bar::HexChar(wchar_t ch) {
 }
 
 void Bar::StoreWheel(int which, int hex, bool done) { // live while dragging, saved on release
+    if (which == 0 && done) return KeepAccent(1, hex, false);
     WheelColor(which) = hex & 0xFFFFFF;
-    if (which == 0) cfg.accent = 1; // the wheel's accent is the bar's own
+    if (which == 0) cfg.accent = 1, cfg.accentWin = 0; // the wheel's accent is the bar's own
     SyncLook();
     Redraw();
-    if (!done) return;
-    if (which == 0) prefs::SaveNum(L"AccentHex", cfg.accentHex), prefs::SaveNum(L"Accent", 1);
-    else prefs::SaveNum(L"CustomBg", cfg.customBg);
+    if (done) prefs::SaveNum(L"CustomBg", cfg.customBg), ShareSettings();
+}
+
+void Bar::KeepAccent(int mode, int hex, bool win) {
+    cfg.accent = mode, cfg.accentHex = hex & 0xFFFFFF, cfg.accentWin = win ? 1 : 0;
+    prefs::SaveNum(L"AccentHex", cfg.accentHex);
+    prefs::SaveNum(L"AccentWindows", cfg.accentWin);
+    prefs::SaveNum(L"Accent", cfg.accent);
+    SyncLook();
+    Redraw();
+    ShareSettings();
 }
 
 void Bar::SetWheel(const Theme& t, D2D1_POINT_2F o, float R) {

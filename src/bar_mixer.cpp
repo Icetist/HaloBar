@@ -113,8 +113,8 @@ void Bar::DeskKey(int k) {
     std::wstring say;
     int groups = (int)d.groups.size();
     if (k == 0 && mic && mic->Ready()) {
-        mic->SetMuted(!mic->Muted());
-        say = mic->Muted() ? L"Microphone muted" : L"Microphone on";
+        SetMicMuted(!mic->Muted()); // asked live: a key press may follow a mute made elsewhere
+        say = toggles.micMuted ? L"Microphone muted" : L"Microphone on";
     } else if (k == 1 && !d.profiles.empty()) {
         d.Recall((d.profile + 1) % (int)d.profiles.size());
         say = d.profiles[d.profile].name;
@@ -131,12 +131,8 @@ void Bar::DeskKey(int k) {
     }
     if (k != 0) DeskSave();
     if (!d.osd) return;
-    pillNote = sys::Notif{};
-    pillNote.app = L"Mixer";
-    pillNote.title = say;
-    pillUp = true;
-    SetTimer(hwnd, kPillTimer, kPillMs, nullptr);
-    Redraw();
+    ShowPill({.kind = PillKind::Mixer, .id = L"mixer", .app = L"Mixer", .title = say});
+    Redraw(); // the mixer's own page, also when no pill may rise
 }
 
 void Bar::CommitMixName() {
@@ -201,14 +197,17 @@ float Bar::MixList(const Theme& t, const D2D1_RECT_F& r, float y) {
         float v = mic && mic->Ready() ? mic->Level() : 0;
         bool muted = mic && mic->Ready() && mic->Muted(), tap = false;
         D2D1_RECT_F row = Rect(r.left, y, Width(r), kMixRow);
-        if (MixLine(t, row, Ui::Id("mx.mic"), nullptr, glyph::Mic, kNoTint, name, v, muted, 0, tap) && mic) mic->SetLevel(v);
-        if (tap && mic) mic->SetMuted(!muted);
+        if (MixLine(t, row, Ui::Id("mx.mic"), nullptr, glyph::Mic, kNoTint, name, v, muted, 0, tap) && mic) {
+            mic->SetLevel(v);
+            if (muted && v > 0) SetMicMuted(false); // raising it unmutes: the mic tiles follow
+        }
+        if (tap) SetMicMuted(!muted);
         if (mics.size() > 1 && Tiny(ui, t, Ui::Id("mx.mic.next"), Rect(row.right - 82, row.top + 1, 82, kChipH), L"Switch input", kNoTint)) {
             size_t cur = 0;
             for (size_t i = 0; i < mics.size(); ++i)
                 if (mics[i].id == micId) cur = i;
             const auto& next = mics[(cur + 1) % mics.size()];
-            if (sys::SetIn(next.id)) micId = next.id, mic->Refresh();
+            if (sys::SetIn(next.id)) micId = next.id, ReadToggles();
         }
         y += kMixRow;
     }

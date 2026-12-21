@@ -22,13 +22,13 @@ constexpr int kGridCols[3] = {3, 4, 5};
 constexpr float kRowH = 44, kCardH = 112, kCardGap = 8; // a list row; a grid card
 constexpr float kTop = 34, kTabsH = 26, kFoot = 18; // the search row, the kinds, the hint line
 constexpr float kThumb = 30; // a row's picture
-constexpr int kThumbsPerFrame = 6; // previews made per frame while scrolling: the rest next frame
 constexpr int kQueryMax = 200;
 constexpr UINT kPasteMs = 60, kPasteTries = 12; // after the app has the keyboard back: ctrl+v, once the user's own keys are up
 constexpr UINT kSaveMs = 1500; // copies come in bursts: one index write after
 constexpr int kHotkeyId = 0x4842;
 constexpr size_t kPeekChars = 6000; // a preview shows this much text
 constexpr float kSetupLineH = 34;
+constexpr float kKeepViews = 2; // panel heights a row can be scrolled away and keep its picture
 constexpr float kDragStart = 6; // dips the mouse travels with the button down before an item is being dragged out
 constexpr int SysGrid = glyph::kSys | 0xF0E2, SysList = glyph::kSys | 0xEA37, SysEyeOff = glyph::kSys | 0xED1A, SysEye = glyph::kSys | 0xE890;
 constexpr int SysCode = glyph::kSys | 0xE943, SysColor = glyph::kSys | 0xE790, SysDoc = glyph::kSys | 0xE8A5, SysVideo = glyph::kSys | 0xE714, SysMusic = glyph::kSys | 0xEC4F;
@@ -136,8 +136,31 @@ void Bar::OnClipDone(WPARAM id, LPARAM lp) {
         for (clip::Item& it : st.items)
             if (it.id == (uint64_t)id) it.pxTried = false;
     }
-    for (Bar* b : Docks())
+    for (Bar* b : Docks()) {
+        if (!lp && b->clipPeekImg == (uint64_t)id && !b->clipPeekBmp && !b->clipPeekSrc) b->clipPeekImg = 0; // peeked at before its file was there: asked again
         if (b->wgOpen && b->wgKind == kWgClip) b->Redraw();
+    }
+}
+
+void Bar::OnClipView(LPARAM lp) {
+    std::unique_ptr<clip::View> got(reinterpret_cast<clip::View*>(lp));
+    if (!got) return;
+    if (got->want == clip::kWantText) {
+        if (got->id != clipPeekFull || got->text.empty()) return; // another item by now, or unreadable: its start stays
+        clipPeekText = std::move(got->text), clipPeekId = 0; // laid out again with all of it
+        return Redraw();
+    }
+    if (got->want == clip::kWantWhole) {
+        if (got->id != clipPeekImg || !got->px || clipPeekBmp) return;
+        clipPeekSrc = got->px;
+        return Redraw();
+    }
+    clip::Store& st = clip::History();
+    if (got->gen != st.viewGen) return; // the panel closed, or the device went: asked again if it's wanted
+    for (clip::Item& it : st.items) // gone meanwhile: nobody takes it. none yet: OnClipDone has it asked again
+        if (it.id == got->id && got->px && !it.px && !it.bmp) it.px = got->px; // asked twice: the one it has stays
+    for (Bar* b : Docks())
+        if (b->wgOpen && b->wgKind == kWgClip) b->Redraw(); // also when nothing came: the queue has room again
 }
 
 void Bar::OpenClip(float x, bool setup) {
@@ -157,7 +180,9 @@ void Bar::ClipClosed() { // the panel went: its previews and layouts go with it
     if (clipNoteId) ClipNoteDone(true); // a note being typed is kept, as a field losing focus keeps its text
     clip::History().DropPixels();
     clipLays.clear();
-    clipPeekLay.Reset(), clipPeekBmp.Reset(), clipPeekId = 0;
+    clipPeekLay.Reset(), clipPeekBmp.Reset(), clipPeekSrc.Reset(), clipPeekId = clipPeekImg = clipPeekFull = 0;
+    if (canvas) canvas->ForgetImages(); // the last few pictures drawn are held by their brushes
+    clipPeekText.clear();
     clipPeek = clipSetup = false;
     if (clip::History().dirty) clip::History().Save();
 }
@@ -298,30 +323,10 @@ void Bar::ClipChar(wchar_t ch) {
     Redraw();
 }
 
-void Bar::ClipThumb(clip::Item& it) { // its picture, made once while it's on screen
-    if (it.pxTried) return;
-    it.pxTried = true;
-    clip::Store& st = clip::History();
-    UINT px = (UINT)std::lround(kThumb * 2 * scale); // room for the grid's bigger cards
-    if (it.image) {
-        it.px = st.Picture(it, true, (UINT)std::lround(kCardH * scale)); // sealed on disk: opened into memory
-        if (!it.px) it.pxTried = false; // still being written: tried again when the worker says so
-        return;
-    }
-    if (it.kind != clip::kFiles && it.kind != clip::kMedia) return;
-    std::wstring first = it.head.substr(0, it.head.find(L'\n'));
-    if (clip::ImageFile(first)) it.px = gfx::DecodeFile(first.c_str(), (UINT)std::lround(kCardH * scale));
-    if (it.px) return;
-    ComPtr<IShellItemImageFactory> img;
-    HBITMAP hb = nullptr;
-    if (SUCCEEDED(SHCreateItemFromParsingName(first.c_str(), nullptr, IID_PPV_ARGS(&img))) &&
-        SUCCEEDED(img->GetImage({(LONG)px, (LONG)px}, SIIGBF_BIGGERSIZEOK | SIIGBF_INCACHEONLY, &hb))) { // a cached thumbnail, never a slow fresh one
-        it.px = gfx::FromShellBitmap(hb);
-        DeleteObject(hb);
-    } else if (img && SUCCEEDED(img->GetImage({(LONG)px, (LONG)px}, SIIGBF_ICONONLY, &hb))) {
-        it.px = gfx::FromShellBitmap(hb);
-        DeleteObject(hb);
-    }
+void Bar::ClipThumb(clip::Item& it) { // its picture, asked for once while it's on screen: its kind's glyph stands in until it lands
+    if (it.pxTried || !wgOpen) return; // folding away: what it read now would outlive the panel
+    UINT most = (UINT)std::lround(kCardH * scale), icon = (UINT)std::lround(kThumb * 2 * scale); // room for the grid's bigger cards
+    it.pxTried = clip::History().AskView(it, clip::kWantThumb, most, icon, hwnd, WM_APP_CLIPVIEW); // a full queue: asked again as the next one lands
 }
 
 ID2D1SolidColorBrush* Bar::ClipInk(Color c) { // the code colours' brushes: few, kept per colour while the panel is up
@@ -464,15 +469,20 @@ int Bar::DrawClipItems(const Theme& t, const D2D1_RECT_F& body) { // the list or
     float scroll = ui.Smooth(Ui::Id("clip.scroll"), clipScroll, 18);
     bool moved = std::fabs(input.mouse.x - clipMouse.x) + std::fabs(input.mouse.y - clipMouse.y) > 0.5f;
     clipMouse = input.mouse;
-    int pick = -1, menu = -1, pin = -1, drop = -1, hovered = -1, made = 0, drag = -1;
-    if (clipDragged && !input.down && !input.released) clipDragged = false; // the release after a drag has passed: clicks pick again
+    int pick = -1, menu = -1, pin = -1, drop = -1, hovered = -1, drag = -1;
+    if (clipDragged && (input.pressed || (!input.down && !input.released))) clipDragged = false; // the release after a drag has passed, or a new press came right behind it: clicks pick again
     bool plain = GetKeyState(VK_SHIFT) < 0, focusedNow = GetForegroundWindow() == hwnd;
+    const float keep = Height(body) * kKeepViews;
     c.PushClip(Inset(body, 0, -2));
     for (int k = 0; k < n; ++k) {
         float y = body.top + (k / cols) * step - scroll;
-        if (y + ch < body.top || y > body.bottom) continue; // out of view: not drawn, not hit
         int at = clipShown[(size_t)k];
         clip::Item& it = st.items[(size_t)at];
+        if (y + ch < body.top || y > body.bottom) { // out of view: not drawn, not hit
+            bool gone = y + ch < body.top - keep || y > body.bottom + keep;
+            if (gone && wgOpen && (it.px || it.bmp)) it.px.Reset(), it.bmp.Reset(), it.pxTried = false; // scrolled well past: read again if it comes back
+            continue;
+        }
         D2D1_RECT_F cell = Rect(body.left + (k % cols) * (cw + kCardGap), y, cw, ch - (grid ? 0 : 2));
         D2D1_RECT_F hit = {cell.left, (std::max)(cell.top, body.top), cell.right, (std::min)(cell.bottom, body.bottom)};
         uint32_t id = Ui::Id("clip.item", (int)(it.id & 0x7FFFFFFF));
@@ -487,8 +497,8 @@ int Bar::DrawClipItems(const Theme& t, const D2D1_RECT_F& body) { // the list or
         float lit = ui.Smooth(id + 3, sel ? 1.0f : h.hover ? 0.7f : 0, 18);
         c.Fill(cell, grid ? 14.0f : 11.0f, t.text.Alpha((grid ? 0.05f : 0) + 0.07f * lit));
         if (sel && focusedNow) c.Stroke(cell, grid ? 14.0f : 11.0f, t.accent.Alpha(0.55f), 1.2f);
-        if ((it.image || it.kind == clip::kFiles || it.kind == clip::kMedia) && !it.pxTried && made < kThumbsPerFrame) ClipThumb(it), ++made;
-        if (it.px && !it.bmp && ctx) ctx->CreateBitmapFromWicBitmap(it.px.Get(), nullptr, &it.bmp);
+        if ((it.image || it.kind == clip::kFiles || it.kind == clip::kMedia) && !it.pxTried) ClipThumb(it);
+        if (wgOpen && it.px && !it.bmp && ctx && SUCCEEDED(ctx->CreateBitmapFromWicBitmap(it.px.Get(), nullptr, &it.bmp))) it.px.Reset(); // on the device now: one copy is enough
         if (grid) DrawClipCard(t, cell, it);
         else DrawClipRow(t, cell, it, k);
         if (h.hover || ph.hover || dh.hover || it.pinned) {
@@ -505,7 +515,6 @@ int Bar::DrawClipItems(const Theme& t, const D2D1_RECT_F& body) { // the list or
         float lane = Height(body) - 8, thumb = (std::max)(24.0f, lane * Height(body) / (Height(body) + most));
         c.Fill(Rect(body.right + 2, body.top + 4 + (lane - thumb) * (scroll / most), 3, thumb), 1.5f, t.text.Alpha(0.14f));
     }
-    if (made >= kThumbsPerFrame) ui.Wake(); // more previews to make: next frame
     if (pin >= 0) ClipPin(pin);
     else if (drop >= 0) ClipDrop(drop);
     else if (pick >= 0) ClipPick(pick, plain);
@@ -518,7 +527,7 @@ int Bar::DrawClipItems(const Theme& t, const D2D1_RECT_F& body) { // the list or
 void Bar::DrawClipRow(const Theme& t, const D2D1_RECT_F& r, clip::Item& it, int place) {
     Canvas& c = ui.C();
     D2D1_RECT_F pic = Rect(r.left + 8, (r.top + r.bottom) / 2 - kThumb / 2, kThumb, kThumb);
-    if (it.bmp) c.Image(it.bmp.Get(), pic, 7, 1);
+    if (it.bmp && wgOpen) c.Image(it.bmp.Get(), pic, 7, 1); // folding away, they may already be another screen's
     else if (it.kind == clip::kColor) {
         c.Fill(pic, 8, Color::Rgb(it.argb & 0xFFFFFF, (it.argb >> 24) / 255.0f));
         c.Stroke(pic, 8, t.hairTop, 1);
@@ -543,11 +552,11 @@ void Bar::DrawClipRow(const Theme& t, const D2D1_RECT_F& r, clip::Item& it, int 
 void Bar::DrawClipCard(const Theme& t, const D2D1_RECT_F& r, clip::Item& it) {
     Canvas& c = ui.C();
     D2D1_RECT_F face = Rect(r.left + 6, r.top + 6, Width(r) - 12, Height(r) - 30);
-    if (it.bmp && it.image) c.Image(it.bmp.Get(), face, 9, 1);
+    if (it.bmp && it.image && wgOpen) c.Image(it.bmp.Get(), face, 9, 1);
     else if (it.kind == clip::kColor) {
         c.Fill(face, 9, Color::Rgb(it.argb & 0xFFFFFF, (it.argb >> 24) / 255.0f));
         c.Stroke(face, 9, t.hairTop, 1);
-    } else if (it.bmp) {
+    } else if (it.bmp && wgOpen) {
         float s = (std::min)(Height(face) - 8, 56.0f);
         c.Image(it.bmp.Get(), Rect((face.left + face.right) / 2 - s / 2, (face.top + face.bottom) / 2 - s / 2, s, s), 6, 1);
     } else if (it.kind == clip::kLink) {
@@ -586,16 +595,17 @@ void Bar::DrawClipPeek(const Theme& t, const D2D1_RECT_F& body, clip::Item& it) 
     c.Text(meta, Rect(in.left, in.bottom - 14, Width(in), 14), Weight::Regular, 10.5f, t.textLow);
     in.bottom -= 22;
     if (it.image) {
-        if (clipPeekImg != it.id) { // the picture at the card's size, decoded once
-            clipPeekImg = it.id, clipPeekBmp.Reset();
-            if (auto src = st.Picture(it, false, (UINT)std::lround((std::max)(Width(in), Height(in)) * scale)); src && ctx)
-                ctx->CreateBitmapFromWicBitmap(src.Get(), nullptr, &clipPeekBmp);
+        if (clipPeekImg != it.id) { // the picture at the card's size, read and decoded once
+            clipPeekImg = it.id, clipPeekBmp.Reset(), clipPeekSrc.Reset();
+            c.ForgetImages(); // the one peeked at before is a panel's size
+            st.AskView(it, clip::kWantWhole, (UINT)std::lround((std::max)(Width(in), Height(in)) * scale), 0, hwnd, WM_APP_CLIPVIEW);
         }
-        if (clipPeekBmp) {
-            D2D1_SIZE_F sz = clipPeekBmp->GetSize();
+        if (clipPeekSrc && ctx) ctx->CreateBitmapFromWicBitmap(clipPeekSrc.Get(), nullptr, clipPeekBmp.ReleaseAndGetAddressOf()), clipPeekSrc.Reset();
+        if (ID2D1Bitmap* pic = clipPeekBmp ? clipPeekBmp.Get() : it.bmp.Get()) { // the small one, stretched, until it lands
+            D2D1_SIZE_F sz = pic->GetSize();
             float k = (std::min)(Width(in) / (std::max)(1.0f, sz.width), Height(in) / (std::max)(1.0f, sz.height));
             float w = sz.width * k, h = sz.height * k;
-            c.Image(clipPeekBmp.Get(), Rect((in.left + in.right - w) / 2, (in.top + in.bottom - h) / 2, w, h), 8, 1);
+            c.Image(pic, Rect((in.left + in.right - w) / 2, (in.top + in.bottom - h) / 2, w, h), 8, 1);
         }
         return;
     }
@@ -631,7 +641,11 @@ void Bar::DrawClipPeek(const Theme& t, const D2D1_RECT_F& body, clip::Item& it) 
         uint32_t back = clip::ThemeBack(st.opt.theme);
         if (back) c.Fill(Rect(in.left - 6, top - 4, Width(in) + 12, in.bottom - top + 8), 10, Color::Rgb(back));
     }
-    std::wstring text = st.Full(it).substr(0, kPeekChars);
+    if (it.more && clipPeekFull != it.id) { // the rest of a long text is in its own file: its start shows until that's read
+        clipPeekFull = it.id, clipPeekText.clear();
+        st.AskView(it, clip::kWantText, (UINT)kPeekChars, 0, hwnd, WM_APP_CLIPVIEW);
+    }
+    std::wstring text = it.more && !clipPeekText.empty() ? clipPeekText : it.head;
     if (IDWriteTextLayout* lay = ClipLayout(it, text, Width(in), in.bottom - top, it.kind == clip::kCode ? 12.0f : 13.0f, t, true)) {
         Color ink = it.kind == clip::kCode && (clip::ThemeBack(st.opt.theme) || st.opt.theme) ? Color::Rgb(clip::ThemeInk(st.opt.theme, clip::kPlain)) : t.text;
         if (ID2D1SolidColorBrush* b = ClipInk(ink)) {

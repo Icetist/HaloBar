@@ -31,7 +31,7 @@ struct Pane {
     int hover = -1;
     bool tracking = false;
     float slide = 0; // where the content starts: +down, -up, dips
-    ULONGLONG born = 0;
+    double born = 0; // ms
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<ID2D1Layer> layer;
     ComPtr<ID2D1Bitmap> pic;
@@ -53,6 +53,13 @@ struct State {
     bool done = false;
 };
 State* s = nullptr; // the open menu, only while Pick runs
+
+double NowMs() { // the tick count moves 10 to 16 ms at a time: too coarse for a fade this short
+    static const double freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)f.QuadPart; }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000 / freq;
+}
 
 float Ease(float x) { return 1 - (1 - x) * (1 - x) * (1 - x); }
 
@@ -226,7 +233,7 @@ void Paint(Pane& p) {
     if (!p.rt && !MakeTarget(p)) return;
     const Theme& t = s->t;
     Canvas& c = *p.canvas;
-    float k = Ease((std::min)(1.0f, (float)(GetTickCount64() - p.born) / kOpenMs));
+    float k = Ease((std::min)(1.0f, (float)(NowMs() - p.born) / kOpenMs));
     p.rt->BeginDraw();
     p.rt->SetTransform(D2D1::IdentityMatrix());
     if (s->glass) {
@@ -269,7 +276,7 @@ bool Open(Pane& p, RECT r, bool isSub) {
         MARGINS m = {-1, -1, -1, -1};
         DwmExtendFrameIntoClientArea(p.hwnd, &m);
     }
-    p.born = GetTickCount64();
+    p.born = NowMs();
     SetTimer(p.hwnd, kAnimTimer, kFrameMs, nullptr); // only while the content fades in
     ShowWindow(p.hwnd, isSub ? SW_SHOWNOACTIVATE : SW_SHOW);
     return true;
@@ -431,7 +438,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == kAnimTimer) {
-            if (GetTickCount64() - p->born >= (ULONGLONG)kOpenMs) KillTimer(hwnd, kAnimTimer);
+            if (NowMs() - p->born >= kOpenMs) KillTimer(hwnd, kAnimTimer);
             Redraw(*p);
         } else if (wp == kSubTimer) {
             KillTimer(hwnd, kSubTimer);
@@ -498,6 +505,10 @@ RECT Where(const Place& at, int w, int h, const RECT& mon) {
 
 }
 
+bool (*next)(MSG*) = [](MSG* m) { return GetMessageW(m, nullptr, 0, 0) > 0; };
+
+bool Up() { return s != nullptr; }
+
 UINT Pick(HWND owner, const std::vector<Item>& items, const Place& place, const Theme& t, float scale, const Head* head) {
     if (s || items.empty() || !Register()) return 0; // one at a time
     State state;
@@ -523,11 +534,10 @@ UINT Pick(HWND owner, const std::vector<Item>& items, const Place& place, const 
     }
     SetForegroundWindow(s->main.hwnd); // so the keys come here and a click elsewhere deactivates it
     HWINEVENTHOOK fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    MSG m;
+    MSG m{};
     while (!s->done) {
-        BOOL got = GetMessageW(&m, nullptr, 0, 0);
-        if (got <= 0) { // quitting: the menu goes, and the main loop still hears it
-            if (got == 0) PostQuitMessage((int)m.wParam);
+        if (!next(&m)) { // quitting: the menu goes, and the main loop still hears it
+            if (m.message == WM_QUIT) PostQuitMessage((int)m.wParam);
             break;
         }
         if (OutsideClick(m)) { // a press anywhere else closes the menu and is spent on it, as native menus do

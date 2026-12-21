@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,6 +27,7 @@ public:
     void SetLevel(float level);
     bool Muted() const;
     void SetMuted(bool muted);
+    unsigned Binds() const;  // goes up each time it takes hold of a device: whoever listens to that device follows
 private:
     explicit AudioDev(int flow);  // EDataFlow as int, avoids mmdeviceapi include
     struct Impl;
@@ -79,13 +81,15 @@ void Shutdown();
 void SignOut();
 }
 
+bool Online(); // any way out to the internet: a route lookup, nothing sent
+
 class Updater { // checks halobar's github releases, swaps in a newer exe
 public:
     Updater();
     ~Updater();
     Updater(const Updater&) = delete;
     Updater& operator=(const Updater&) = delete;
-    enum Result : WPARAM { kInstalled, kCurrent, kFailed, kDownloading }; // wparam of msg; downloading only for manual checks
+    enum Result : WPARAM { kInstalled, kCurrent, kFailed, kDownloading, kOffline, kUnverified }; // wparam of msg; downloading only for manual checks. failed: github didn't answer; offline: no network at all; unverified: the download wasn't the release's own
     void Check(HWND notify, UINT msg, bool manual = false); // background; posts kInstalled once the new exe is in place, a manual check also posts the other outcomes
     std::wstring Applied() const; // tag that was installed, or being fetched
 private:
@@ -102,9 +106,11 @@ struct Stats { // astraeus island's: cpu, memory and gpu load, sampled on a time
     double cpu = 0;  // 0..1
     double mem = 0;  // used fraction 0..1
     double memUsedGb = 0, memTotalGb = 0;
-    double gpu = -1;  // -1 = no gpu counter
+    double gpu = -1;  // -1 = no gpu counter, 0 while nobody asks for it
     int threads = 0;  // logical cpus
 };
+
+void GpuWanted(int every); // samples between reads of windows' costly gpu counter, 0 (the default) to close it
 
 class StatSrc {  // pimpl keeps pdh headers out of here
 public:
@@ -117,6 +123,33 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;  // null if init failed
 };
+
+struct ProcRow {
+    std::wstring name;  // no .exe, same-name processes merged
+    double cpu = 0;  // share of all cores 0..1
+    uint64_t memBytes = 0;  // private working set
+};
+
+class ProcSrc { // astraeus island's: what keeps the pc busy. holds a large buffer, so it lives only while its panel is open
+public:
+    ProcSrc();
+    ~ProcSrc();
+    ProcSrc(const ProcSrc&) = delete;
+    ProcSrc& operator=(const ProcSrc&) = delete;
+    std::vector<ProcRow> Top(size_t n);  // first call has zero cpu, needs baseline
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+struct Net { // the way out to the internet; its speed and the wi-fi's name are read elsewhere
+    bool online = false;
+    std::wstring adapter, lanIp; // its friendly name; this pc's address on it
+    bool operator==(const Net&) const = default;
+};
+
+Net ReadNet(); // route and adapter tables, nothing sent; fast, but not for a frame
+std::wstring PublicIp(std::atomic<bool>& stop, std::atomic<void*>& slot); // asks a web service, so only when the user does; HttpCancel ends it early. empty: no answer
 
 struct WxHour {
     int hour = 0;  // local hour of day
@@ -143,7 +176,7 @@ struct Wx {
     int nDays = 0;
 };
 
-class WxSvc { // astraeus island's forecast: open-meteo, located once from the ip, cached half an hour
+class WxSvc { // astraeus island's forecast: open-meteo, for a typed city or located from the ip, cached half an hour
 public:
     WxSvc();
     ~WxSvc();
@@ -151,6 +184,10 @@ public:
     WxSvc& operator=(const WxSvc&) = delete;
     void Refresh(HWND notify, UINT msg);  // no-op while cached or busy
     Wx Get() const;  // thread-safe snapshot
+    void SetCity(const std::wstring& name, HWND notify, UINT msg);  // a place typed by hand, looked up with open-meteo; empty goes back to ip lookup
+    std::wstring City() const;  // what was typed, empty when found by ip
+    enum CityState { kCityNone, kCitySearching, kCityFound, kCityMissing };
+    int State() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

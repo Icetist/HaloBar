@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
 
@@ -31,6 +33,7 @@ constexpr wchar_t kAside[] = L"index.unreadable"; // an index we couldn't open, 
 constexpr const wchar_t* kSideExts[] = {L".txt", L".htm", L".rtf", L".png", L".t.png"}; // an item's own files
 constexpr size_t kFilesMax = 512; // paths kept from one file copy
 constexpr size_t kPngMax = 64u << 20; // a png bigger than this on the clipboard is not kept
+constexpr size_t kViewsMax = 48; // small previews waiting at once, more than any panel shows: a long scroll can't queue hundreds nobody sees
 constexpr UINT kThumbPx = 256; // the previews' longest side, in pixels
 constexpr int kTitleLow = 0; // option floors and ceilings
 constexpr wchar_t kNoApps[] = L"ClipNoApps", kNoSites[] = L"ClipNoSites";
@@ -108,14 +111,16 @@ bool Replace(const std::wstring& path, const std::string& bytes) { // whole or n
 
 bool Sealed(const std::string& raw) { return raw.size() >= sizeof(kSealTag) && memcmp(raw.data(), kSealTag, sizeof(kSealTag)) == 0; }
 
-bool Seal(const std::string& plain, std::string& out) { // dpapi with the current user's key: another account or machine can't open it
-    DATA_BLOB in{(DWORD)plain.size(), (BYTE*)plain.data()}, ent{(DWORD)sizeof(kEntropy), (BYTE*)kEntropy}, got{};
+bool Seal(const void* data, size_t n, std::string& out) { // dpapi with the current user's key: another account or machine can't open it
+    DATA_BLOB in{(DWORD)n, (BYTE*)data}, ent{(DWORD)sizeof(kEntropy), (BYTE*)kEntropy}, got{};
     if (!CryptProtectData(&in, nullptr, &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &got)) return false;
     out.assign(kSealTag, sizeof(kSealTag));
     out.append(reinterpret_cast<const char*>(got.pbData), got.cbData);
     LocalFree(got.pbData);
     return true;
 }
+
+bool Seal(const std::string& plain, std::string& out) { return Seal(plain.data(), plain.size(), out); }
 
 bool Unseal(const std::string& raw, std::string& out) { // a plain file from before passes as is; false: sealed, but not for us
     if (!Sealed(raw)) return out = raw, true;
@@ -129,12 +134,12 @@ bool Unseal(const std::string& raw, std::string& out) { // a plain file from bef
 
 bool SealTo(const std::wstring& path, const void* data, size_t n) { // never written in the clear: no seal, no file
     std::string sealed;
-    return Seal(std::string(static_cast<const char*>(data), n), sealed) && Replace(path, sealed);
+    return Seal(data, n, sealed) && Replace(path, sealed);
 }
 
 bool ReadAll(const std::wstring& path, std::string& out, size_t most) {
     out.clear();
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr); // an item deleted while the worker reads it still goes
     if (f == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= 0 && (size_t)size.QuadPart <= most;
@@ -275,8 +280,7 @@ HGLOBAL Dib(const std::string& png, bool& ok) { // a png's pixels as a bottom-up
     return dib;
 }
 
-bool EncodePng(IWICBitmapSource* src, std::string& out) { // into memory: it's sealed before it touches the disk
-    out.clear();
+ComPtr<IStream> EncodePng(IWICBitmapSource* src) { // into memory: it's sealed before it touches the disk. null: it failed
     ComPtr<IStream> mem;
     ComPtr<IWICStream> st;
     ComPtr<IWICBitmapEncoder> enc;
@@ -290,12 +294,24 @@ bool EncodePng(IWICBitmapSource* src, std::string& out) { // into memory: it's s
         FAILED(f->CreateStream(&st)) || FAILED(st->InitializeFromIStream(mem.Get())) || FAILED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
         FAILED(enc->Initialize(st.Get(), WICBitmapEncoderNoCache)) || FAILED(enc->CreateNewFrame(&fr, nullptr)) || FAILED(fr->Initialize(nullptr)) || FAILED(fr->SetSize(w, h)) ||
         FAILED(fr->SetPixelFormat(&fmt)) || FAILED(fr->WriteSource(conv.Get(), nullptr)) || FAILED(fr->Commit()) || FAILED(enc->Commit()))
-        return false;
+        return nullptr;
+    return mem;
+}
+
+bool SealStream(const std::wstring& path, IStream* mem) { // straight from where it was encoded, no copy in between
     HGLOBAL g = nullptr;
     STATSTG stat{};
-    if (FAILED(mem->Stat(&stat, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(mem.Get(), &g))) return false;
-    if (const void* p = GlobalLock(g)) out.assign(static_cast<const char*>(p), (size_t)stat.cbSize.QuadPart), GlobalUnlock(g);
-    return !out.empty();
+    if (!mem || FAILED(mem->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart == 0 || FAILED(GetHGlobalFromStream(mem, &g))) return false;
+    const void* p = GlobalLock(g);
+    if (!p) return false;
+    bool ok = SealTo(path, p, (size_t)stat.cbSize.QuadPart);
+    GlobalUnlock(g);
+    return ok;
+}
+
+std::mutex& EncodeLock() { // one picture compressed at a time: a burst of screenshots can't pile up their buffers
+    static std::mutex* m = new std::mutex; // never freed: a worker may outlive the statics as the app leaves
+    return *m;
 }
 
 ComPtr<IWICBitmapSource> Scaled(IWICBitmapSource* src, UINT most) { // fits most pixels on its longer side
@@ -322,7 +338,7 @@ void WriteImage(ImageJob job) {
     std::thread([job = std::move(job)]() mutable {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ComPtr<IWICBitmapSource> src = job.bmp;
-        std::string bytes;
+        ComPtr<IStream> thumb, whole; // encoded, not yet sealed
         if (!job.png.empty()) {
             SealTo(job.full, job.png.data(), job.png.size());
             ComPtr<IWICStream> st;
@@ -331,10 +347,20 @@ void WriteImage(ImageJob job) {
             if (SUCCEEDED(gfx::Wic()->CreateStream(&st)) && SUCCEEDED(st->InitializeFromMemory((BYTE*)job.png.data(), (DWORD)job.png.size())) &&
                 SUCCEEDED(gfx::Wic()->CreateDecoderFromStream(st.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)))
                 src = fr;
-            if (src && EncodePng(Scaled(src.Get(), kThumbPx).Get(), bytes)) SealTo(job.thumb, bytes.data(), bytes.size());
+            if (src) {
+                std::lock_guard<std::mutex> one(EncodeLock());
+                thumb = EncodePng(Scaled(src.Get(), kThumbPx).Get());
+            }
+            SealStream(job.thumb, thumb.Get());
         } else if (src) {
-            if (EncodePng(src.Get(), bytes)) SealTo(job.full, bytes.data(), bytes.size());
-            if (EncodePng(Scaled(src.Get(), kThumbPx).Get(), bytes)) SealTo(job.thumb, bytes.data(), bytes.size());
+            {
+                std::lock_guard<std::mutex> one(EncodeLock());
+                thumb = EncodePng(Scaled(src.Get(), kThumbPx).Get());
+                whole = EncodePng(src.Get());
+                src.Reset(), job.bmp.Reset(); // a 4k screenshot's 33 mb, gone before the sealing makes its copies
+            }
+            SealStream(job.thumb, thumb.Get()), thumb.Reset();
+            SealStream(job.full, whole.Get());
         }
         src.Reset(), job.bmp.Reset(); // the pixels go before the message: the ui may read the files at once
         PostMessageW(job.notify, job.msg, (WPARAM)job.id, 0);
@@ -360,6 +386,72 @@ bool PngSize(const std::string& png, uint32_t& w, uint32_t& h) { // from the hea
     auto be = [&](size_t at) { return (uint32_t)(uint8_t)png[at] << 24 | (uint32_t)(uint8_t)png[at + 1] << 16 | (uint32_t)(uint8_t)png[at + 2] << 8 | (uint8_t)png[at + 3]; };
     w = be(16), h = be(20);
     return w && h;
+}
+
+struct ViewJob { // all the worker needs: it never touches the store
+    uint64_t id = 0, gen = 0;
+    Want want = kWantThumb;
+    bool sealed = false; // one of our own files, opened into memory; else a file the user copied
+    std::wstring path;
+    UINT most = 0, icon = 0;
+    HWND to = nullptr;
+    UINT msg = 0;
+};
+
+struct ViewQueue {
+    std::mutex lock;
+    std::deque<ViewJob> jobs;
+    bool running = false; // its thread is up; it ends once the queue is empty
+};
+
+ViewQueue& Views() {
+    static ViewQueue* q = new ViewQueue; // never freed: the worker may outlive the statics as the app leaves
+    return *q;
+}
+
+ComPtr<IWICBitmapSource> FilePicture(const std::wstring& path, UINT most, UINT icon) {
+    if (ImageFile(path))
+        if (ComPtr<IWICBitmapSource> px = gfx::DecodeFile(path.c_str(), most)) return px;
+    ComPtr<IShellItemImageFactory> img;
+    HBITMAP hb = nullptr;
+    SIZE size = {(LONG)icon, (LONG)icon};
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&img)))) return nullptr;
+    if (FAILED(img->GetImage(size, SIIGBF_BIGGERSIZEOK | SIIGBF_INCACHEONLY, &hb)) && FAILED(img->GetImage(size, SIIGBF_ICONONLY, &hb))) return nullptr; // a cached thumbnail, never a slow fresh one; else its icon
+    ComPtr<IWICBitmapSource> px = gfx::FromShellBitmap(hb);
+    DeleteObject(hb);
+    return px;
+}
+
+void ReadView(const ViewJob& j, View& out) {
+    std::string raw;
+    if (j.want == kWantText) {
+        if (ReadOpen(j.path, raw, kTextMax * sizeof(wchar_t))) out.text.assign(reinterpret_cast<const wchar_t*>(raw.data()), (std::min)(raw.size() / sizeof(wchar_t), (size_t)j.most));
+    } else if (!j.sealed) {
+        out.px = FilePicture(j.path, j.most, j.icon);
+    } else if (ReadOpen(j.path, raw, kPngMax)) { // fails while it's still being written
+        out.px = gfx::Decode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), j.most); // decoded at once: the buffer can go
+    }
+}
+
+void ViewLoop() {
+    HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); // the shell's image factories want an sta
+    ViewQueue& q = Views();
+    for (;;) {
+        ViewJob j;
+        {
+            std::lock_guard<std::mutex> g(q.lock);
+            if (q.jobs.empty()) {
+                q.running = false;
+                break;
+            }
+            j = std::move(q.jobs.front());
+            q.jobs.pop_front();
+        }
+        auto* got = new View{j.id, j.gen, j.want, nullptr, {}};
+        ReadView(j, *got);
+        if (!PostMessageW(j.to, j.msg, 0, (LPARAM)got)) delete got; // the bar went: nobody to tell
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
 }
 
 std::wstring Trimmed(const std::wstring& s) {
@@ -583,10 +675,25 @@ std::string Store::Opened(const Item& it, const wchar_t* ext, size_t most) const
     return out;
 }
 
-ComPtr<IWICBitmapSource> Store::Picture(const Item& it, bool thumb, UINT maxPx) const {
-    std::string png = Opened(it, thumb ? L".t.png" : L".png", kPngMax);
-    if (png.empty()) return nullptr; // still being written, or gone
-    return gfx::Decode(reinterpret_cast<const uint8_t*>(png.data()), png.size(), maxPx); // decoded at once: the buffer can go
+bool Store::AskView(const Item& it, Want want, UINT most, UINT icon, HWND to, UINT msg) const {
+    ViewJob j{it.id, viewGen, want, it.image || want == kWantText, {}, most, icon, to, msg};
+    if (j.sealed) j.path = File(it.id, want == kWantText ? L".txt" : want == kWantWhole ? L".png" : L".t.png");
+    else j.path = it.head.substr(0, it.head.find(L'\n')); // the first of the files
+    ViewQueue& q = Views();
+    {
+        std::lock_guard<std::mutex> g(q.lock);
+        if (want == kWantThumb) {
+            if (q.jobs.size() >= kViewsMax) return false;
+            q.jobs.push_back(std::move(j));
+        } else { // the peek is what's being looked at: first in line, and the one before it isn't needed any more
+            std::erase_if(q.jobs, [&](const ViewJob& o) { return o.want == want && o.to == to; });
+            q.jobs.push_front(std::move(j));
+        }
+        if (q.running) return true;
+        q.running = true;
+    }
+    std::thread(ViewLoop).detach();
+    return true;
 }
 
 bool Store::Export(const Item& it, std::wstring& path) const {
@@ -631,6 +738,12 @@ void Store::Unload() {
 }
 
 void Store::DropPixels() {
+    ++viewGen; // one being read right now is dropped as it lands
+    {
+        ViewQueue& q = Views();
+        std::lock_guard<std::mutex> g(q.lock);
+        std::erase_if(q.jobs, [](const ViewJob& j) { return j.want == kWantThumb; }); // a peek answers to its own panel
+    }
     for (Item& it : items) it.px.Reset(), it.bmp.Reset(), it.pxTried = false;
 }
 

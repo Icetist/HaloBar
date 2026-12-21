@@ -1,6 +1,7 @@
 #include "prefs.h"
 
 #include <algorithm>
+#include <climits>
 #include <string>
 
 namespace prefs {
@@ -10,6 +11,7 @@ constexpr wchar_t kIslandKey[] = L"Software\\Astraeus"; // astraeus island's set
 constexpr wchar_t kBarKey[] = L"Software\\HaloBar"; // the bar's own settings, per user
 constexpr wchar_t kOldBarKey[] = L"Software\\AstraeusBar"; // the name before halobar, moved over once
 constexpr int kIslandStarfall = 5; // island's own starfall look: worn here only by following it, never offered as the bar's pick
+int winAccent = -1; // 0xRRGGBB, -1 not read yet
 HKEY watched = nullptr; // island's key, held open while its change notification is armed
 
 int Read(const wchar_t* key, const wchar_t* name, int fallback) {
@@ -62,13 +64,17 @@ Look IslandLook(bool notOnDesktop) {
     l.followsBar = l.look == 4;
     if (!l.followsBar) l.bgOpacity = (std::clamp)(theme(L"BgOpacity", 100), Settings::kMinOpacity, 100); // clamped as island clamps it; 4 follows the bar back: the default ends the loop
     if (l.look < 0 || (l.look > 3 && l.look != kIslandStarfall && l.look != Settings::kClear && l.look != Settings::kChrome)) l.look = 0; // a look this build doesn't know, or 4 (following us): the default one
-    l.accentFixed = theme(L"AccentMode", 0) == 1;
+    int accentMode = theme(L"AccentMode", 0); // 0 the wallpaper, 1 its hex, 2 windows' own accent
+    l.accentWin = accentMode == 2;
+    l.accentFixed = accentMode == 1 || l.accentWin;
     l.accentHex = theme(L"AccentHex", l.accentHex) & 0xFFFFFF; // rgb only, any stray alpha byte dropped
+    if (l.accentWin) l.accentHex = WinAccent(l.accentHex);
     l.customBg = theme(L"CustomBg", l.customBg) & 0xFFFFFF;
     l.glassBlur = theme(L"GlassBlur", l.glassBlur);
     l.glassTint = (std::clamp)(theme(L"GlassTint", -1), -1, 0xFFFFFF);
     if (l.glassBlur < 0 || l.glassBlur > 100) l.glassBlur = 100;
-    int rm = Read(kIslandKey, L"ReduceMotion", -1);
+    int rm = Read(kBarKey, L"ReduceMotion", Settings::kFollow); // picked here: that, whatever island and windows say
+    if (rm < 0 || rm > 1) rm = Read(kIslandKey, L"ReduceMotion", -1);
     if (rm < 0) { // island not set up: follow windows
         BOOL anim = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
@@ -91,23 +97,32 @@ Settings Load() {
     s.opacity = num(L"Opacity", s.opacity, Settings::kMinOpacity, 100);
     s.accent = num(L"Accent", s.accent, -1, 1);
     s.accentHex = Read(kBarKey, L"AccentHex", s.accentHex) & 0xFFFFFF;
+    s.accentWin = num(L"AccentWindows", s.accentWin, 0, 1);
     s.customBg = Read(kBarKey, L"CustomBg", s.customBg) & 0xFFFFFF;
     s.appsTheme = num(L"AppsTheme", 0, 0, 1);
+    bool appsAccent = Read(kBarKey, L"AccentApps", INT_MIN) != INT_MIN; // an accent of its own, picked before windows' was a choice: not windows'
     s.otherSet = {lookNum(L"LookApps", s.look), num(L"AccentApps", s.accent, -1, 1), Read(kBarKey, L"AccentHexApps", s.accentHex) & 0xFFFFFF,
-                  Read(kBarKey, L"CustomBgApps", s.customBg) & 0xFFFFFF, num(L"GlassBlurApps", s.blur, 0, 100), num(L"OpacityApps", s.opacity, Settings::kMinOpacity, 100), num(L"GlassTintApps", s.glassTint, -1, 0xFFFFFF)}; // never set: the desktop's
+                  Read(kBarKey, L"CustomBgApps", s.customBg) & 0xFFFFFF, num(L"GlassBlurApps", s.blur, 0, 100), num(L"OpacityApps", s.opacity, Settings::kMinOpacity, 100), num(L"GlassTintApps", s.glassTint, -1, 0xFFFFFF), num(L"AccentWindowsApps", appsAccent ? 0 : s.accentWin, 0, 1)}; // never set: the desktop's
     int sized = Read(kBarKey, L"Size", -1); // the old three sizes carry over until the dock is first dragged to one of its own
     s.zoom = num(L"Zoom", sized == 1 ? 100 : sized == 2 ? 112 : Settings::kZoomDef, Settings::kZoomMin, Settings::kZoomMax);
     s.room = num(L"Room", s.room, 0, 1);
     s.widgets = Read(kBarKey, L"Widgets", s.widgets) & 0x3FF;
     s.mods = Read(kBarKey, L"Mods", s.mods) & 0xFFF;
-    if (Read(kBarKey, L"ModsV", 1) < 2) { // show desktop came after the rest: settings saved before it get it switched on, once
-        s.mods |= 1 << 11;
+    if (int had = Read(kBarKey, L"ModsV", 1); had < 3) { // once, for settings saved before
+        if (had < 2) s.mods |= 1 << 11; // show desktop came after the rest: switched on
+        s.mods &= ~1; // workspaces had a bit, set, but nowhere to show: they come to the dock switched off
         SaveNum(L"Mods", s.mods);
-        SaveNum(L"ModsV", 2);
+        SaveNum(L"ModsV", 3);
     }
     s.launcher = num(L"Launcher", s.launcher, 0, 1);
     s.pills = num(L"Pills", s.pills, 0, 1);
     s.pillsOwn = num(L"PillsOwn", s.pillsOwn, 0, 1);
+    s.powerPills = num(L"PowerPills", s.powerPills, 0, 1);
+    s.batLow = num(L"BatteryLow", s.batLow, Settings::kBatLowMin, Settings::kBatLowMax);
+    s.inUsePill = num(L"InUsePill", s.inUsePill, 0, 1);
+    s.meetPill = num(L"MeetPill", s.meetPill, 0, 1);
+    s.hud = num(L"Hud", s.hud, 0, 1);
+    s.downloadPill = num(L"DownloadPill", s.downloadPill, 0, 1);
     s.song = num(L"Song", s.song, 0, 1);
     s.screens = num(L"Screens", s.screens, 0, 1);
     s.align = num(L"Align", s.align, 0, 2);
@@ -118,6 +133,7 @@ Settings Load() {
     s.startIcon = num(L"StartIcon", s.startIcon, 0, 1); // the old sparkle face reads as halobar's
     s.hoverPlay = num(L"HoverPlay", s.hoverPlay, 0, 1);
     s.dockLyrics = num(L"DockLyrics", s.dockLyrics, 0, 1);
+    s.playerLyrics = num(L"PlayerLyrics", s.playerLyrics, 0, 1);
     s.date = num(L"Date", s.date, 0, 1);
     s.dockFloat = num(L"DockFloat", s.dockFloat, 0, 1);
     s.dockBody = num(L"DockBody", s.dockBody, Settings::kBodyTheme, Settings::kBodyClear);
@@ -127,11 +143,17 @@ Settings Load() {
     s.a11yContrast = num(L"A11yContrast", s.a11yContrast, Settings::kContrastAuto, Settings::kContrastOff);
     s.a11yFollow = num(L"A11yFollowText", s.a11yFollow, 0, 1);
     s.a11yText = num(L"A11yText", s.a11yText, Settings::kTextMin, Settings::kTextMax);
+    s.reduceMotion = num(L"ReduceMotion", s.reduceMotion, -1, 1);
     s.a11yKeys = num(L"A11yKeys", s.a11yKeys, 0, 1);
     s.a11yReader = num(L"A11yReader", s.a11yReader, 0, 1);
+    s.autoUpdate = num(kAutoUpdate, s.autoUpdate, 0, 1);
     s.clock24 = num(L"Clock24", s.clock24, -1, 1); // -1 follows the windows region format
     return s;
 }
+
+void KeepWinAccent(int hex) { winAccent = hex; }
+
+int WinAccent(int fallback) { return winAccent >= 0 ? winAccent : fallback; }
 
 HANDLE WatchIsland() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kIslandKey, 0, KEY_NOTIFY, &watched) != ERROR_SUCCESS) {
@@ -171,7 +193,7 @@ void SaveForApps(bool on) { saveApps = on; }
 void SaveNum(const wchar_t* name, int v) {
     std::wstring apps;
     if (saveApps)
-        for (const wchar_t* k : {L"Look", L"Accent", L"AccentHex", L"CustomBg", L"GlassBlur", L"Opacity", L"GlassTint"})
+        for (const wchar_t* k : {L"Look", L"Accent", L"AccentHex", L"CustomBg", L"GlassBlur", L"Opacity", L"GlassTint", L"AccentWindows"})
             if (!wcscmp(name, k)) {
                 apps = std::wstring(name) + L"Apps";
                 name = apps.c_str();
@@ -179,6 +201,11 @@ void SaveNum(const wchar_t* name, int v) {
             }
     DWORD value = (DWORD)v;
     RegSetKeyValueW(HKEY_CURRENT_USER, kBarKey, name, REG_DWORD, &value, sizeof(value)); // creates the key if missing
+}
+
+void SaveAccentHex(int hex, bool apps) {
+    DWORD value = (DWORD)hex;
+    RegSetKeyValueW(HKEY_CURRENT_USER, kBarKey, apps ? L"AccentHexApps" : L"AccentHex", REG_DWORD, &value, sizeof(value));
 }
 
 void Delete(const wchar_t* name) { RegDeleteKeyValueW(HKEY_CURRENT_USER, kBarKey, name); }

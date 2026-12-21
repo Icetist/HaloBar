@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "glyphs.h"
+#include "mem.h"
 
 namespace {
 
@@ -25,6 +26,11 @@ std::wstring Folded(std::wstring s) {
 wchar_t Letter(const std::wstring& name) { // the heading a name sits under: its first letter, or # for numbers and symbols
     wchar_t ch = name.empty() ? L'#' : (wchar_t)std::towupper(name[0]);
     return std::iswalpha(ch) ? ch : L'#';
+}
+
+UINT LaunchPx(float scale) { // the grid's icon size in pixels: drawn 1:1, never stretched
+    if (mem::Now() >= mem::Small) return Icons::kShellPx; // stretched a little as it's drawn: a bigger one costs the shell 256 px pictures of every app
+    return (UINT)(std::max)((long)Icons::kShellPx, std::lround(kGridIcon * scale));
 }
 
 struct AppsLoad { // what the worker brings back
@@ -52,7 +58,7 @@ void Bar::LoadApps(bool withIcons) { // two steps on a worker: the names first, 
     if (appsLoading) return; // one load at a time; the running one will post its result
     appsLoading = true;
     HWND to = hwnd; // captured by value: the worker never touches the bar itself
-    UINT px = (UINT)(std::max)(48L, std::lround(kGridIcon * scale)); // the grid's icon size in pixels: drawn 1:1, never stretched
+    UINT px = LaunchPx(scale);
     std::thread([to, px, withIcons] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED); // the shell's app folder needs com on this thread too
         auto* list = new AppsLoad{sys::ListApps(), {}};
@@ -63,7 +69,7 @@ void Bar::LoadApps(bool withIcons) { // two steps on a worker: the names first, 
             icons->icons.resize(names.size());
             for (size_t i = 0; i < names.size(); ++i) {
                 HBITMAP hb = sys::AppIcon(names[i], (int)px);
-                if (hb) icons->icons[i] = gfx::FromShellBitmap(hb), DeleteObject(hb); // its own pixels, independent of the hbitmap freed here; null: the tile shows a letter
+                if (hb) icons->icons[i] = Icons::Fit(gfx::FromShellBitmap(hb).Get(), px), DeleteObject(hb); // only the size drawn is kept: the shell often hands back 256 px. null: the tile shows a letter
                 if ((i + 1) % kIconBatch == 0 && i + 1 < names.size()) { // a batch in: shown at once, the rest still coming
                     auto* part = new AppsLoad{{}, icons->icons};
                     if (!PostMessageW(to, WM_APP_APPS, 3, (LPARAM)part)) delete part;
@@ -88,13 +94,17 @@ void Bar::OnApps(WPARAM step, LPARAM lp) { // step 0: names, all done; 1: names,
         if (got->icons.size() == appList.size()) appIcons = std::move(got->icons), appIconsDone = true; // a size mismatch means the list was reloaded meanwhile
         appBmps.clear(); // device bitmaps are made again from the new icons on the next draw
         appsLoading = false;
+        if (!launchOpen) SweepSoon(); // closed before they came: nothing else would let them go
     } else {
         appList = std::move(got->appList);
         appIcons.assign(appList.size(), nullptr); // old icons no longer line up with the new list
         appIconsDone = false;
         appBmps.clear();
         appsAt = GetTickCount64() / 1000.0;
-        if (step == 0) appsLoading = false;
+        if (step == 0) {
+            appsLoading = false;
+            if (launchOpen) LoadApps(true); // opened while only the names were being read: the icons were never asked for
+        }
     }
     delete got;
     if (launchOpen) Redraw(); // closed: nothing to show, so no frame
@@ -296,7 +306,7 @@ void Bar::DrawLauncher(const Theme& t, ID2D1Geometry* shape) { // a search bar, 
     else if (query.empty() && !launchAll && launchHits.empty())
         c.Text(L"Pin apps to the dock and they show here", Rect(body.left, body.top + 60, Width(body), 18), Weight::Regular, 13, t.textLow, Align::Center);
     c.PushClip(body);
-    UINT px = (UINT)(std::max)(48L, std::lround(kGridIcon * scale));
+    UINT px = LaunchPx(scale); // the same for the pins, read through the dock's cache
     ComPtr<ID2D1SolidColorBrush> ink; // one for every name this frame
     rt->CreateSolidColorBrush(t.text.D2D(), &ink);
     for (int k = 0; k < (int)launchHits.size(); ++k) {

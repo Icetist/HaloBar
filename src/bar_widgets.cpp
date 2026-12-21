@@ -16,9 +16,11 @@
 #include <cstdio>
 #include <random>
 
+#include "faces_state.h"
 #include "feeds.h"
 #include "glyphs.h"
 #include "picker.h"
+#include "sys_sound.h"
 #include "widgets.h"
 
 #pragma comment(lib, "iphlpapi.lib")
@@ -26,7 +28,14 @@
 namespace {
 
 constexpr int kFilesMax = 12; // downloads and folder items shown
+constexpr wchar_t kPaste = 0x16; // ctrl+v, as a character
+constexpr size_t kCityMax = 60; // a typed city, as astraeus has it
 constexpr float kXSize = 15; // edit mode's remove badge
+constexpr UINT kDonePillMs = 15000; // a countdown or a focus block is over: up long enough to look over and press a button
+constexpr double kBellLookSec = 60; // windows' timers stand still while the pc sleeps: a long countdown is looked at each minute
+constexpr double kFocusGoneSec = 600; // a block that ended this long ago ended in the pc's sleep: nobody is at it any more
+constexpr double kNetGapSec = 10; // no ticks for this long: the network graph's minute is over, it starts again
+constexpr int kNetLookTicks = 5; // an open network panel looks at the adapter again every 10 s
 constexpr float kDragStart = 6; // dips moved before a press is a drag
 
 const wg::Meta kMeta[] = { // in Bar::Wg order
@@ -189,6 +198,7 @@ void Bar::LoadSlots() {
     }
     wgSlots = std::move(desk);
     focusMin = (std::clamp)(prefs::ReadNum(L"WgFocusMin", 25), 1, duration::kMaxSec / 60); // any length since it can be typed
+    breakMin = (std::clamp)(prefs::ReadNum(L"WgBreakMin", 5), 1, duration::kMaxSec / 60);
     waterGoal = (std::clamp)(prefs::ReadNum(L"WgWaterGoal", 8), 1, 30);
     fahrenheit = prefs::ReadNum(L"WgFahrenheit", 0) != 0;
     folderPick = (std::clamp)(prefs::ReadNum(L"WgFolder", 0), 0, 4);
@@ -204,6 +214,18 @@ void Bar::SaveSlots() {
     SaveSet(slotsApps); // the set being shown is the one edited
     SyncWidgets();
     Redraw();
+    ShareSlots();
+}
+
+void Bar::ShareSlots() {
+    for (Bar* b : Docks()) {
+        if (b == this) continue;
+        (b->slotsApps ? b->wgSlotsOther : b->wgSlots) = DeskSlots();
+        (b->slotsApps ? b->wgSlots : b->wgSlotsOther) = AppsSlots();
+        b->wgSel = b->dragSlot = -1;
+        b->SyncWidgets();
+        b->Redraw();
+    }
 }
 
 void Bar::SyncSlotSet() {
@@ -221,7 +243,8 @@ void Bar::SyncWidgets() {
     SyncFit();
     SyncClip(); // the history loads, listens and takes its quick key only while the widget is in a dock
     SyncFaces();
-    if (NeedsStats() && !statSrc && !statMaking) { // opening the performance counters can take seconds: never on the ui thread
+    AskLive(); // the downloads folder is watched only for this widget or the finished pill
+    if (NeedsStats() && !statSrc && !statMaking) { // made off the ui thread; the costly gpu counter waits until the stats panel opens
         statMaking = true;
         std::thread([h = hwnd] {
             auto* src = new sys::StatSrc();
@@ -229,12 +252,12 @@ void Bar::SyncWidgets() {
             if (!PostMessageW(h, WM_APP_STATSRC, 0, (LPARAM)src)) delete src;
         }).detach();
     } else if (!NeedsStats()) {
-        statSrc.reset();
+        statSrc.reset(); // never waits: a gpu counter still opening is let go on a thread
     }
     if (NeedsStats() || HasWg(kWgNet)) SetCoalescableTimer(hwnd, kStatsTimer, 2000, nullptr, 500); // both read every 2 s while in sight
     else KillTimer(hwnd, kStatsTimer);
     if (HasWg(kWgWeather) || !FaceKinds().empty()) RefreshWx(); // cached half an hour: a no-op most of the time
-    if (HasWg(kWgWater)) water = prefs::ReadNum(L"WaterDay", 0) == WgToday() ? prefs::ReadNum(L"WaterCount", 0) : 0; // a new day starts at none
+    if (HasWg(kWgWater)) water = prefs::ReadNum(L"WaterCount", 0), waterDay = prefs::ReadNum(L"WaterDay", 0), StepWater();
     if ((HasWg(kWgNotes)) && !noteLoaded) noteLoaded = true, note = ReadUtf8(LocalFile(L"notes.txt"));
     if ((HasWg(kWgTodo) || HasWg(kWgHabit)) && !listsLoaded) { // read once: the panels write them back
         listsLoaded = true;
@@ -263,7 +286,7 @@ void Bar::SyncWidgets() {
     }
     if (HasWg(kWgPhoto) && !photoSrc) PickPhoto();
     if (!HasWg(kWgPhoto)) photoSrc.Reset(), photoBmp.Reset(); // gone: its pixels go too
-    if (HasWg(kWgFiles) && files.empty()) LoadFiles(L""); // the newest download, for the medium and large faces
+    if (HasWg(kWgFiles) && files.empty()) LoadFiles(FOLDERID_Downloads); // the newest download, for the medium and large faces
     if (HasWg(kWgDrives) && drives.empty()) LoadDrives(); // the count on its face
 }
 
@@ -300,8 +323,7 @@ faces::Host Bar::FaceHost() {
     h.resync = [](void* self) { static_cast<Bar*>(self)->SyncFaces(); }; // new leagues followed, or a game opened: fetched from now, not at the next refresh
     h.setBright = [](void* self, int percent) {
         Bar* b = static_cast<Bar*>(self);
-        b->bright.Set(percent);
-        b->brightPct = percent;
+        b->SetBright(percent);
         b->Redraw();
     };
     return h;
@@ -325,20 +347,60 @@ void Bar::SyncFaces() { // what every dock's faces read from outside: nothing is
 
 void Bar::FaceTick() {
     KillTimer(hwnd, kFaceTimer);
+    if (StatsUnseen()) { // hidden: nothing to draw, and the countdown's bell has its own timer. the first frame back in sight ticks again
+        facesParked = true;
+        return;
+    }
     int ms = faces::NextMs(FaceKinds(), FaceHost());
-    if (ms <= 0) return;
-    constexpr int kUnseenMs = 5000; // hidden: only a running timer's bell needs a look
-    SetCoalescableTimer(hwnd, kFaceTimer, StatsUnseen() ? (std::max)(ms, kUnseenMs) : ms, nullptr, ms >= 5000 ? 1000 : 50);
+    if (ms > 0) SetCoalescableTimer(hwnd, kFaceTimer, ms, nullptr, ms >= 5000 ? 1000 : 50);
+}
+
+void Bar::StepWater() { // a new day starts at none; the day is kept here, as a click comes from inside a frame
+    if (int today = WgToday(); waterDay != today) water = 0, waterDay = today;
+}
+
+void Bar::SyncBell() {
+    if (lead) return lead->SyncBell(); // one countdown for every screen
+    double at = faces::state::TimerEndsAt();
+    if (at == bellAt) return;
+    bellAt = at;
+    ArmBell();
+    if (at > 0) PillDone(L"timer"); // started again by hand: the last one's word is old
+    for (Bar* b : Docks()) {
+        b->FaceTick();
+        if (!b->Hidden()) b->Redraw();
+    }
+}
+
+void Bar::ArmBell() {
+    KillTimer(hwnd, kBellTimer);
+    if (!faces::state::TimerRunning()) return;
+    SetTimer(hwnd, kBellTimer, (UINT)((std::min)(faces::state::TimerLeft(), kBellLookSec) * 1000) + 20, nullptr);
+}
+
+void Bar::OnBell() {
+    if (faces::state::TimerCheck()) {
+        int secs = (int)std::lround(faces::state::TimerLength());
+        wchar_t ran[24];
+        if (secs % 60) swprintf_s(ran, L"%d:%02d", secs / 60, secs % 60);
+        else if (secs < 3600) swprintf_s(ran, L"%d min", secs / 60);
+        else swprintf_s(ran, L"%dh %dm", secs / 3600, secs / 60 % 60);
+        sound::Play(sound::Cue::Timer);
+        ShowPill({.kind = PillKind::Timer, .id = L"timer", .app = L"Timer", .title = L"Time's up", .body = ran, .buttons = {DockPill::Button{L"Start again", kPillAgain}}, .ms = kDonePillMs});
+    }
+    ArmBell();
+    SyncBell();
 }
 
 void Bar::WidgetTick() { // every 2 s, only while the dock or a panel shows: unseen numbers aren't read
     if (full || (sink > 0.5f && !wgOpen)) return;
     bool moved = false;
     if (statSrc) {
+        sys::GpuWanted(wgOpen && wgKind == kWgStats ? 1 : 0); // only the open panel shows it; said before each dock's own sample, so another screen's dock doesn't read it too
         sys::Stats s = statSrc->Sample();
         moved = std::lround(s.cpu * 40) != std::lround(stats.cpu * 40) || std::lround(s.mem * 40) != std::lround(stats.mem * 40); // a visible step of the bars
         stats = s;
-        cpuHist[cpuAt] = (float)s.cpu, cpuAt = (cpuAt + 1) % 30;
+        cpuHist[cpuAt] = (float)s.cpu, memHist[cpuAt] = (float)s.mem, cpuAt = (cpuAt + 1) % kHist;
     }
     if (HasWg(kWgNet)) {
         MIB_IF_TABLE2* tab = nullptr;
@@ -351,16 +413,20 @@ void Bar::WidgetTick() { // every 2 s, only while the dock or a panel shows: uns
             }
             FreeMibTable(tab);
             double now = (double)GetTickCount64() / 1000, dt = now - netAt;
+            if (dt > kNetGapSec) std::fill(std::begin(downHist), std::end(downHist), 0.0f), std::fill(std::begin(upHist), std::end(upHist), 0.0f);
             if (netAt > 0 && dt > 0.2 && in >= netIn && out >= netOut) {
                 double d = (in - netIn) / dt, u = (out - netOut) / dt;
                 moved = moved || std::fabs(d - netDown) > 1024 || std::fabs(u - netUp) > 1024;
                 netDown = d, netUp = u;
+                downHist[netHistAt] = (float)d, upHist[netHistAt] = (float)u, netHistAt = (netHistAt + 1) % kHist;
             }
             netIn = in, netOut = out, netAt = now;
         }
     }
     SyncFit();
-    if (moved || (wgOpen && wgKind == kWgStats)) Redraw();
+    bool netOpen = wgOpen && wgKind == kWgNet;
+    if (netOpen && ++netTicks >= kNetLookTicks) AskNet(); // another network, or a new address on it
+    if (moved || netOpen || (wgOpen && wgKind == kWgStats)) Redraw();
 }
 
 // ---- the sources ----
@@ -369,67 +435,195 @@ void Bar::OnPick(WPARAM rgb, LPARAM ok) {
     if (ok) pickHex = (int)(rgb & 0xFFFFFF), Redraw(); // the picker copied its hex already
 }
 
-void Bar::StepFocus() {
-    KillTimer(hwnd, kFocusTimer);
-    if (focusEnd <= 0) return;
-    double left = focusEnd - (double)GetTickCount64() / 1000;
-    if (left <= 0) { // done: a pill says so, and a soft chime
-        focusEnd = 0;
-        MessageBeep(MB_ICONASTERISK);
-        pillNote = {};
-        pillNote.app = L"Focus";
-        pillNote.title = L"Session done";
-        pillNote.body = L"Take five, then start another";
-        pillUp = true;
-        SetTimer(hwnd, kPillTimer, kPillMs, nullptr);
-    } else {
-        double toFlip = std::fmod(left, 60.0); // the shown minute changes then
-        SetTimer(hwnd, kFocusTimer, (UINT)((toFlip < 0.5 ? 60.0 : toFlip) * 1000) + 50, nullptr);
-    }
-    Redraw();
+void Bar::FocusMoved() {
+    for (Bar* b : Docks())
+        if (!b->Hidden()) b->Redraw();
 }
 
-void Bar::LoadFiles(const std::wstring& dirIn) { // the newest few in a folder, with their icons: read when asked, never polled
-    files.clear();
-    std::wstring base = dirIn;
-    if (base.empty()) {
-        PWSTR dir = nullptr;
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &dir))) return;
-        base = dir;
-        CoTaskMemFree(dir);
+void Bar::FocusToggle() {
+    if (lead) return lead->FocusToggle();
+    constexpr double kHeldMin = 1; // paused in its last moment: still a session to carry on
+    FocusRun& f = focusRun;
+    double now = (double)GetTickCount64() / 1000;
+    if (f.end > 0) {
+        f.held = (std::max)(kHeldMin, f.end - now), f.end = 0;
+        KillTimer(hwnd, kFocusTimer);
+        return FocusMoved();
     }
-    filesDir = base;
-    struct Found {
-        std::wstring name;
-        FILETIME at;
+    if (!f.On()) f = {}, f.held = f.len = focusMin * 60.0;
+    f.end = now + f.held, f.held = 0;
+    StepFocus();
+}
+
+void Bar::FocusStop() {
+    if (lead) return lead->FocusStop();
+    KillTimer(hwnd, kFocusTimer);
+    focusRun = {};
+    PillDone(L"focus");
+    FocusMoved();
+}
+
+void Bar::FocusNext(bool skipped) {
+    FocusRun& f = focusRun;
+    if (!f.On()) return; // stopped meanwhile
+    bool kept = false; // a session nobody can see or stop any more doesn't go round for ever
+    for (Bar* b : Docks())
+        for (const auto* set : {&b->wgSlots, &b->wgSlotsOther}) kept = kept || std::any_of(set->begin(), set->end(), [](const WgSlot& s) { return s.kind == kWgFocus; });
+    if (!kept) return FocusStop();
+    if (f.rest) ++f.round;
+    f.rest = !f.rest;
+    f.len = (f.rest ? breakMin : focusMin) * 60.0;
+    f.end = (double)GetTickCount64() / 1000 + f.len, f.held = 0;
+    StepFocus();
+    if (skipped) return PillDone(L"focus"); // they asked for it: no bell
+    sound::Play(f.rest ? sound::Cue::FocusDone : sound::Cue::BreakDone);
+    std::wstring body = f.rest ? std::to_wstring(breakMin) + L" min, then round " + std::to_wstring(f.round + 1) : L"Round " + std::to_wstring(f.round) + L", " + std::to_wstring(focusMin) + L" min";
+    ShowPill({.kind = PillKind::Focus, .id = L"focus", .app = L"Focus", .title = f.rest ? L"Take a break" : L"Break's over", .body = body,
+              .buttons = {DockPill::Button{L"Skip", kPillSkip}, DockPill::Button{L"Stop", kPillStop}}, .ms = kDonePillMs});
+}
+
+void Bar::StepFocus() { // the main dock's timer: the next minute shown, or the block's end
+    KillTimer(hwnd, kFocusTimer);
+    if (focusRun.end <= 0) return;
+    double left = focusRun.end - (double)GetTickCount64() / 1000;
+    if (left < -kFocusGoneSec) return FocusStop();
+    if (left <= 0) return FocusNext(false);
+    double toFlip = std::fmod(left, 60.0); // the shown minute changes then
+    if (toFlip < 0.5) toFlip += 60; // just did
+    SetTimer(hwnd, kFocusTimer, (UINT)((std::min)(toFlip, left) * 1000) + 50, nullptr);
+    FocusMoved();
+}
+
+void Bar::SetFocusMins(int work, int rest) { // one session for every screen, so one length too; a block that's running keeps its own
+    for (Bar* b : Docks()) b->focusMin = work, b->breakMin = rest;
+    prefs::SaveNum(L"WgFocusMin", work), prefs::SaveNum(L"WgBreakMin", rest);
+    focusTyping = false, draftFocus.clear();
+    FocusMoved();
+}
+
+bool Bar::FocusTyped(int& work, int& rest) const {
+    auto mins = [](const std::wstring& s) { // whole minutes, as the widget counts them
+        int seconds = duration::Parse(s);
+        return seconds ? (std::max)(1, (seconds + 30) / 60) : 0;
     };
-    std::vector<Found> all;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileExW((base + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (f == INVALID_HANDLE_VALUE) return;
+    size_t cut = draftFocus.find(L'/');
+    int w = mins(draftFocus.substr(0, cut)), b = cut == std::wstring::npos ? breakMin : mins(draftFocus.substr(cut + 1));
+    if (!w || !b) return false;
+    work = w, rest = b;
+    return true;
+}
+
+void Bar::LoadFiles(const GUID& folder) { // the newest few in a folder, with their pictures: read when asked, never polled
+    bool other = !IsEqualGUID(folder, filesOf);
+    if (filesBusy && !other) { // being read already, but maybe listed before the file this is about: once more after it
+        filesAgain = true;
+        return;
+    }
+    if (other) files.clear(), filesDir.clear(), filesOf = folder, filesRead = false; // never one folder's files under another's name
+    filesBusy = true, filesAgain = false;
+    std::vector<FileRow> have = files; // what's shown stays, and its pictures aren't made again
+    for (FileRow& r : have) r.icon.Reset(); // the device's copies never leave this thread
+    std::thread([h = hwnd, ask = ++filesAsk, folder, px = (UINT)std::lround(36 * scale), have = std::move(have)]() mutable {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); // some thumbnail makers want an sta
+        ReadFiles(h, ask, folder, px, std::move(have));
+        if (SUCCEEDED(co)) CoUninitialize();
+    }).detach();
+}
+
+void Bar::ReadFiles(HWND to, unsigned ask, const GUID& folder, UINT px, std::vector<FileRow> have) { // on the worker; always ends with a last answer
+    std::wstring base;
+    PWSTR dir = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(folder, 0, nullptr, &dir))) base = dir;
+    CoTaskMemFree(dir);
+    std::vector<FileRow> rows;
+    auto post = [&](bool last) {
+        auto* got = new FilesRead{ask, last, base, rows};
+        if (!PostMessageW(to, WM_APP_FILES, 0, (LPARAM)got)) delete got; // the window went: nobody to tell
+    };
+    WIN32_FIND_DATAW fd{};
+    HANDLE f = base.empty() ? INVALID_HANDLE_VALUE : FindFirstFileExW((base + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (f == INVALID_HANDLE_VALUE) return post(true);
     do {
         if (fd.cFileName[0] == L'.' || (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) continue;
         if (wcsstr(fd.cFileName, L".crdownload") || wcsstr(fd.cFileName, L".part") || !_wcsicmp(fd.cFileName, L"desktop.ini")) continue; // still arriving
-        all.push_back({fd.cFileName, fd.ftLastWriteTime});
+        FileRow r;
+        r.name = fd.cFileName;
+        r.size = (ULONGLONG)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
+        r.at = (ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
+        rows.push_back(std::move(r));
     } while (FindNextFileW(f, &fd));
     FindClose(f);
-    size_t keep = (std::min)((size_t)kFilesMax, all.size());
-    std::partial_sort(all.begin(), all.begin() + keep, all.end(), [](const Found& a, const Found& b) { return CompareFileTime(&a.at, &b.at) > 0; });
-    UINT px = (UINT)std::lround(36 * scale);
-    for (size_t i = 0; i < keep; ++i) {
-        FileRow r{all[i].name, base + L"\\" + all[i].name, nullptr, nullptr};
+    size_t keep = (std::min)((size_t)kFilesMax, rows.size());
+    std::partial_sort(rows.begin(), rows.begin() + keep, rows.end(), [](const FileRow& a, const FileRow& b) { return a.at > b.at; });
+    rows.resize(keep);
+    bool lacking = false;
+    for (FileRow& r : rows) {
+        r.path = base + L"\\" + r.name, r.px = px;
+        for (const FileRow& was : have)
+            if (was.Same(r)) r.pixels = was.pixels;
+        lacking = lacking || !r.pixels;
+    }
+    if (lacking) post(false); // the names now: a fresh video thumbnail can take a second
+    for (FileRow& r : rows) {
+        if (r.pixels) continue;
+        if (!IsWindow(to)) return; // the bar is leaving: no more shell work
         ComPtr<IShellItemImageFactory> img;
         HBITMAP hb = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(r.path.c_str(), nullptr, IID_PPV_ARGS(&img))) && SUCCEEDED(img->GetImage({(LONG)px, (LONG)px}, SIIGBF_BIGGERSIZEOK, &hb))) {
             r.pixels = gfx::FromShellBitmap(hb); // pictures and videos get their thumbnail, the rest their icon
             DeleteObject(hb);
         }
-        files.push_back(std::move(r));
     }
+    post(true);
+}
+
+void Bar::OnFiles(LPARAM lp) {
+    std::unique_ptr<FilesRead> got(reinterpret_cast<FilesRead*>(lp));
+    if (!got || got->ask != filesAsk) return; // another folder was asked for since
+    if (got->last) filesBusy = false;
+    bool same = filesRead && std::equal(files.begin(), files.end(), got->rows.begin(), got->rows.end(),
+                                        [](const FileRow& a, const FileRow& b) { return a.Same(b) && a.pixels == b.pixels; });
+    filesRead = true;
+    filesDir = std::move(got->dir);
+    if (!same) { // else nothing new to show: no frame
+        for (FileRow& r : got->rows)
+            for (const FileRow& was : files)
+                if (r.pixels && r.pixels == was.pixels) r.icon = was.icon;
+        files = std::move(got->rows);
+        if (!Hidden()) Redraw();
+    }
+    if (got->last && filesAgain) LoadFiles(filesOf); // last, so it starts from the pictures just made
+}
+
+bool Bar::WxKind(int k) {
+    if (!IsFace(k)) return k == kWgWeather;
+    std::string_view key = faces::Info(k - kWgFaces).key;
+    return key.starts_with("wx.") || key == "clock.wx" || key == "clock.today";
+}
+
+bool Bar::WantsWx() const {
+    return std::any_of(wgSlots.begin(), wgSlots.end(), [](const WgSlot& s) { return WxKind(s.kind); });
+}
+
+void Bar::SetCity(std::wstring city) {
+    size_t a = city.find_first_not_of(L" \t"), b = city.find_last_not_of(L" \t");
+    city = a == std::wstring::npos ? std::wstring() : city.substr(a, b - a + 1);
+    cityTyping = false, draftCity.clear();
+    Redraw();
+    Bar* src = lead ? lead : this; // the dock that fetches for every screen
+    if (city != src->weather.City()) src->weather.SetCity(city, src->hwnd, WM_APP_WX);
 }
 
 void Bar::WgChar(wchar_t ch) {
     if (IsFace(wgKind)) {
+        if (ch == kPaste) { // a search address or a key is long to type
+            std::wstring text = ClipNow();
+            for (wchar_t p : text)
+                if (p >= 32) faces::Char(wgKind - kWgFaces, p);
+            if (!text.empty()) SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t)); // it may be a key: no copy left behind
+            Redraw();
+            return;
+        }
         if (!faces::Char(wgKind - kWgFaces, ch) && ch == VK_ESCAPE) return SetPanel(Panel::None);
         Redraw();
         return;
@@ -439,13 +633,23 @@ void Bar::WgChar(wchar_t ch) {
         else if (ch == VK_BACK) {
             if (!draftFocus.empty()) draftFocus.pop_back();
         } else if (ch == VK_RETURN) {
-            if (int seconds = duration::Parse(draftFocus)) { // whole minutes, as the widget counts them
-                focusMin = (std::max)(1, (seconds + 30) / 60);
-                prefs::SaveNum(L"WgFocusMin", focusMin);
-                focusTyping = false, draftFocus.clear();
-            }
+            if (int work = 0, rest = 0; FocusTyped(work, rest)) SetFocusMins(work, rest);
         } else if (ch >= 32 && draftFocus.size() < duration::kMaxChars) {
             draftFocus += ch;
+        }
+        Redraw();
+        return;
+    }
+    if (wgKind == kWgGallery && cityTyping) { // the forecast's city, not the search
+        if (ch == VK_RETURN) return SetCity(draftCity);
+        if (ch == VK_ESCAPE) cityTyping = false, draftCity.clear();
+        else if (ch == VK_BACK) {
+            if (!draftCity.empty()) draftCity.pop_back();
+        } else if (ch == kPaste) {
+            for (wchar_t p : ClipNow())
+                if (p >= 32 && draftCity.size() < kCityMax) draftCity += p;
+        } else if (ch >= 32 && ch != 127 && draftCity.size() < kCityMax) {
+            draftCity += ch;
         }
         Redraw();
         return;
@@ -481,7 +685,11 @@ void Bar::WgChar(wchar_t ch) {
     Redraw();
 }
 
-void Bar::SaveNote() { WriteUtf8(LocalFile(L"notes.txt"), note); }
+void Bar::SaveNote() {
+    WriteUtf8(LocalFile(L"notes.txt"), note);
+    for (Bar* b : Docks())
+        if (b != this && b->noteLoaded) b->note = note, b->Redraw(); // its older copy would be written over this one
+}
 
 void Bar::SaveLists() {
     std::wstring t, h;
@@ -489,6 +697,8 @@ void Bar::SaveLists() {
     for (const Habit& b : habits) h += b.name + L"\t" + std::to_wstring(b.last) + L"\t" + std::to_wstring(b.streak) + L"\n";
     WriteUtf8(LocalFile(L"todos.txt"), t);
     WriteUtf8(LocalFile(L"habits.txt"), h);
+    for (Bar* b : Docks())
+        if (b != this && b->listsLoaded) b->todos = todos, b->habits = habits, b->todoPick = b->todoHeld = -1, b->Redraw(); // its older copies would be written over these
 }
 
 void Bar::PickPhoto() { // a random picture from Pictures and its first folders, decoded small on its own thread
@@ -535,20 +745,22 @@ void Bar::PickPhoto() { // a random picture from Pictures and its first folders,
 void Bar::OpenWidget(int w, float x) {
     if (wgOpen && wgKind == w) return SetPanel(Panel::None); // asked again: it closes
     static const KNOWNFOLDERID* const kFolders[] = {&FOLDERID_Documents, &FOLDERID_Desktop, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos};
-    if (w == kWgFiles) LoadFiles(L"");
+    if (w == kWgFiles) LoadFiles(FOLDERID_Downloads);
     if (w == kWgDrives) LoadDrives(); // fresh as it opens
-    if (w == kWgFolder) {
-        PWSTR dir = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(*kFolders[folderPick], 0, nullptr, &dir))) LoadFiles(dir);
-        CoTaskMemFree(dir);
-    }
+    if (w == kWgBattery) batRead = false, AskBattery();
+    if (w == kWgNet) netRead = false, netCopied = -1, AskNet();
+    if (w == kWgFolder) LoadFiles(*kFolders[folderPick]);
     if (w == kWgNotes && !noteLoaded) noteLoaded = true, note = ReadUtf8(LocalFile(L"notes.txt"));
     draft.clear();
     if (IsFace(w)) faces::OpenPanel(w - kWgFaces);
     wgKind = w;
     Anchor(x, false); // over the dock, from the widget that asked
     SetPanel(Panel::Widget);
+    if (w == kWgStats) SetTimer(hwnd, kStatsTimer, 1, nullptr); // the gpu counter starts opening now, not at the next tick: its bar fills sooner
     if (Typing()) SetForegroundWindow(hwnd); // typing goes here while it's open, as the launcher
+    if (w == kWgClip) // its pictures are one dock's at a time: they live on the device that shows them. last, so the keyboard passes straight here
+        for (Bar* b : Docks())
+            if (b != this && b->wgOpen && b->wgKind == kWgClip) b->SetPanel(Panel::None);
 }
 
 void Bar::StartEdit() { // the dock's editor, over the wallpaper: the dock stays live under it to move and remove widgets
@@ -605,7 +817,7 @@ void Bar::DrawWidgets(const Theme& t, float x, float top) { // x: where along th
         if (w <= 0 && s.kind == kWgMedia) continue; // the song switched off in settings: not drawn, no room kept
         int z = Vert() || s.kind == kWgSpace ? 0 : s.size; // a column holds every widget at its small face; a space's size is its width
         uint32_t id = Ui::Id("wg.slot", s.kind + nth[(size_t)i]);
-        float sx = ui.Smooth(id + 5, x, 22); // the others slide when one moves
+        float sx = ui.Smooth(id + 5, x, 22, kPosEps); // the others slide when one moves
         if (editing && i == dragSlot) sx = Along(input.mouse) - wgGrab; // the held one rides the mouse
         D2D1_RECT_F r = Spot(sx, w, top);
         x += w + kWegGap;
@@ -699,8 +911,15 @@ void Bar::DrawWidgets(const Theme& t, float x, float top) { // x: where along th
     }
 }
 
-void Bar::LoadDrives() { // letters, labels and space: a few cheap calls, made only when asked
-    drives.clear();
+void Bar::LoadDrives() { // letters, labels and space, read only when asked
+    if (drivesBusy) return void(drivesAgain = true); // one read at a time: a drive that hangs holds one thread, not one per ask
+    drivesBusy = true, drivesAgain = false;
+    std::thread(ReadDrives, hwnd).detach();
+}
+
+void Bar::ReadDrives(HWND to) { // on the worker
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr); // an empty card reader stays quiet
+    auto* got = new std::vector<DriveRow>;
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
         if (!(mask & (1u << i))) continue;
@@ -711,16 +930,25 @@ void Bar::LoadDrives() { // letters, labels and space: a few cheap calls, made o
         d.letter = root[0];
         d.removable = type == DRIVE_REMOVABLE || type == DRIVE_CDROM;
         wchar_t label[MAX_PATH] = {};
-        UINT was = SetErrorMode(SEM_FAILCRITICALERRORS); // an empty card reader stays quiet
         GetVolumeInformationW(root, label, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0);
         ULARGE_INTEGER freeBytes{}, total{};
         bool ready = GetDiskFreeSpaceExW(root, &freeBytes, &total, nullptr) != FALSE;
-        SetErrorMode(was);
         if (!ready && type == DRIVE_CDROM) continue; // no disc in it
         d.label = label[0] ? label : (type == DRIVE_REMOTE ? L"Network drive" : d.removable ? L"Removable drive" : L"Local disk");
         d.total = total.QuadPart, d.free = freeBytes.QuadPart;
-        drives.push_back(d);
+        got->push_back(std::move(d));
     }
+    if (!PostMessageW(to, WM_APP_DRIVES, 0, (LPARAM)got)) delete got; // the window went: nobody to tell
+}
+
+void Bar::OnDrives(LPARAM lp) {
+    std::unique_ptr<std::vector<DriveRow>> got(reinterpret_cast<std::vector<DriveRow>*>(lp));
+    drivesBusy = false;
+    if (got && (*got != drives || drives.empty())) {
+        drives = std::move(*got);
+        if (!Hidden()) Redraw();
+    }
+    if (drivesAgain) LoadDrives(); // a stick came or went while this was being read
 }
 
 void Bar::Eject(wchar_t letter) {

@@ -16,21 +16,27 @@ constexpr float kHeadH = 24; // the app's name, a line over its windows
 constexpr float kRadius = 16; // island's card radius
 constexpr float kMediaH = 44; // the transport row under the thumbnails
 constexpr int kMaxTiles = 6; // more windows than this: the sheet lists them all
+constexpr D2D1_RENDER_TARGET_TYPE kTarget = D2D1_RENDER_TARGET_TYPE_SOFTWARE; // a little text and a few fills, dwm draws the thumbnails: not worth a graphics device of its own
 constexpr wchar_t kClass[] = L"HaloBarPreview";
 
 }
 
-Preview::~Preview() { Hide(); } // thumbnails are dwm resources: always unregister
+Preview::~Preview() { Free(); } // thumbnails are dwm resources: always unregister
 
 void Preview::Show(HWND own, const std::wstring& k, const std::wstring& nm, const std::vector<Win>& wins, POINT at, float sc, const Theme& theme, int med, int sd) {
     if (wins.empty()) {
         Hide();
         return;
     }
-    bool same = hwnd && k == key && wins.size() == tiles.size(); // hover fires every move: don't rebuild for nothing
-    for (size_t i = 0; same && i < wins.size(); ++i) same = tiles[i].win.hwnd == wins[i].hwnd && tiles[i].win.title == wins[i].title;
-    same = same && nm == name;
-    if (same && at.x == anchor.x && at.y == anchor.y && med == media) return; // already showing exactly this
+    bool same = shown && k == key && sc == scale && sd == side && at.x == anchor.x && at.y == anchor.y
+        && (std::min)(wins.size(), (size_t)kMaxTiles) == tiles.size(); // hover and titles fire all the time: don't rebuild for nothing
+    for (size_t i = 0; same && i < tiles.size(); ++i) same = tiles[i].win.hwnd == wins[i].hwnd;
+    same = same && nm.empty() == name.empty() && !((med ^ media) & kHasMedia); // the name's line and the transport row make it taller
+    if (same) {
+        if (Refresh(nm, wins, med)) t = theme, InvalidateRect(hwnd, nullptr, FALSE); // the thumbnails stay registered: they'd blink
+        return;
+    }
+    if (sc != scale) canvas.reset(), rt.Reset(); // the target's dpi is set as it's made
     media = med;
     owner = own;
     key = k;
@@ -62,20 +68,55 @@ void Preview::Show(HWND own, const std::wstring& k, const std::wstring& nm, cons
     }
     Layout(); // size and place first: thumbnails are positioned in client pixels
     Thumbs();
+    Present();
+}
+
+bool Preview::Refresh(const std::wstring& nm, const std::vector<Win>& wins, int med) {
+    bool changed = nm != name || med != media;
+    name = nm;
+    media = med;
+    for (size_t i = 0; i < tiles.size(); ++i)
+        if (tiles[i].win.title != wins[i].title) tiles[i].win.title = wins[i].title, changed = true;
+    return changed;
+}
+
+void Preview::Present() {
+    BOOL cloak = TRUE;
+    bool fresh = !shown;
+    if (fresh) DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)); // the window still holds the last card: out of sight until this one is painted
+    shown = true;
     ShowWindow(hwnd, SW_SHOWNOACTIVATE); // never steal focus from the app under the mouse
     InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd); // painted now: the card has moved already, with the old words on it
+    if (!fresh) return;
+    cloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    if (rt && (rt->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED)) InvalidateRect(hwnd, nullptr, FALSE); // that frame was dropped, as the window couldn't be seen
 }
 
 void Preview::Hide() {
+    if (!shown) return;
+    shown = false;
     Unthumb();
     tiles.clear();
+    if (tracking) {
+        TRACKMOUSEEVENT tm = {sizeof(tm), TME_CANCEL | TME_LEAVE, hwnd, 0}; // or hiding under the mouse would report a leave to the next card
+        TrackMouseEvent(&tm);
+    }
+    ShowWindow(hwnd, SW_HIDE);
+    hover = -2; // -2: nothing hovered, unlike -1 which means the media row
+    hoverMedia = -1;
+    hoverClose = inside = tracking = false;
+    media = 0; // a click still queued finds no button
+    key.clear();
+}
+
+void Preview::Free() {
+    Hide();
     canvas.reset(); // the canvas holds brushes made on rt, so it goes first
     rt.Reset();
-    if (hwnd) DestroyWindow(hwnd); // destroyed, not hidden: nothing kept while idle
+    if (hwnd) DestroyWindow(hwnd); // WM_DESTROY lets go of it
     hwnd = nullptr;
-    hover = -2; // -2: nothing hovered, unlike -1 which means the media row
-    inside = tracking = false;
-    key.clear(); // so the next Show never mistakes itself for the same card
 }
 
 void Preview::Layout() {
@@ -152,10 +193,11 @@ void Preview::Paint() {
     PAINTSTRUCT ps;
     BeginPaint(hwnd, &ps);
     EndPaint(hwnd, &ps); // validates the window; d2d draws outside the paint pair
-    if (!rt) { // made lazily, and again after a device loss
+    bool made = !rt;
+    if (made) { // made lazily, and again after a device loss
         RECT rc;
         GetClientRect(hwnd, &rc);
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(kTarget,
                                                                            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96 * scale, 96 * scale);
         if (FAILED(gfx::D2D()->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(rc.right, rc.bottom)), &rt))) return;
         rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -194,9 +236,10 @@ void Preview::Paint() {
             c.Icon(glyphs[i], o, i == 1 ? 24.0f : 22.0f, ink, true);
         }
     }
-    if (rt->EndDraw() == D2DERR_RECREATE_TARGET) { // gpu reset: rebuild on the next paint
+    if (rt->EndDraw() == D2DERR_RECREATE_TARGET) { // gpu reset, maybe while hidden
         canvas.reset();
         rt.Reset();
+        if (!made) InvalidateRect(hwnd, nullptr, FALSE); // again on a new one; a new one failing too waits for the next change
     }
 }
 
@@ -207,6 +250,7 @@ LRESULT CALLBACK Preview::Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT Preview::Handle(UINT msg, WPARAM wp, LPARAM lp) {
+    if (!shown && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return 0; // queued before it hid: it would count as hovered for good
     switch (msg) {
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE; // the app keeps the keyboard
@@ -232,6 +276,7 @@ LRESULT Preview::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        if (!tracking) return 0; // the last card's, posted before it hid: posts come ahead of moves, so this one hasn't asked yet
         tracking = inside = false;
         hover = -2;
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -268,6 +313,10 @@ LRESULT Preview::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
         Unthumb(); // dwm thumbnails must go before their destination window does
+        canvas.reset();
+        rt.Reset();
+        hwnd = nullptr; // closed from outside too: the next card makes a new one
+        shown = inside = tracking = false;
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

@@ -141,12 +141,23 @@ float Bar::WidgetsW() const {
 std::wstring Bar::WgTip(int kind) const {
     switch (kind) {
     case kWgWeather: return wx.valid ? std::wstring(WxText(wx.code)) + L", " + WgDeg(wx.tempC, fahrenheit) + (wx.place.empty() ? L"" : L" in " + wx.place) : L"Weather";
-    case kWgFocus: return focusEnd > 0 ? L"Focus: click to pause, right click to reset" : focusLeft > 0 ? L"Focus: paused, click to carry on" : L"Focus for " + std::to_wstring(focusMin) + L" minutes";
+    case kWgFocus: {
+        const FocusRun& f = Focus();
+        if (!f.On()) return L"Focus for " + std::to_wstring(focusMin) + L" minutes, then a break of " + std::to_wstring(breakMin);
+        std::wstring what = f.rest ? std::wstring(L"Break") : L"Focus, round " + std::to_wstring(f.round);
+        return what + (f.end > 0 ? L": click to pause, right click to stop" : L": paused, click to carry on");
+    }
     case kWgWater: return L"Water: " + std::to_wstring(water) + L" of " + std::to_wstring(waterGoal) + L" (right click: one less)";
     case kWgBin: return binFull ? L"Recycle Bin (full)" : L"Recycle Bin";
     case kWgPicker: return pickHex >= 0 ? L"Pick a color (the last one is copied)" : L"Pick a color";
     case kWgStats: return L"System stats (right click: Task Manager)";
+    case kWgNet: return L"Network speed (right click: Task Manager)";
     case kWgPhoto: return L"Open this photo (right click: another one)";
+    case kWgBattery: return status.battery ? L"Battery (right click: Windows' settings)" : L"Plugged in";
+    case kWgFiles: {
+        GoingWords g = Going();
+        return g.name.empty() ? std::wstring(L"Downloads") : g.name + L", " + g.size + L" so far";
+    }
     default: return wg::Info(kind).name;
     }
 }
@@ -242,9 +253,9 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
             ComPtr<ID2D1PathGeometry> path;
             ComPtr<ID2D1GeometrySink> sink;
             if (SUCCEEDED(gfx::D2D()->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
-                for (int i = 0; i < 30; ++i) {
-                    float v = cpuHist[(cpuAt + i) % 30];
-                    D2D1_POINT_2F p = {g.left + Width(g) * i / 29, g.bottom - Height(g) * anim::Clamp01(v)};
+                for (int i = 0; i < kHist; ++i) {
+                    float v = cpuHist[(cpuAt + i) % kHist];
+                    D2D1_POINT_2F p = {g.left + Width(g) * i / (kHist - 1), g.bottom - Height(g) * anim::Clamp01(v)};
                     if (i == 0) sink->BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW);
                     else sink->AddLine(p);
                 }
@@ -257,22 +268,25 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
         }
         break;
     }
-    case kWgFocus: { // a ring that empties as the session runs, the minutes left inside it
-        double total = focusMin * 60.0;
-        bool running = focusEnd > 0, paused = !running && focusLeft > 0;
-        double left = running ? (std::max)(0.0, focusEnd - now) : paused ? focusLeft : total;
-        float k = (float)(left / total);
+    case kWgFocus: { // a ring that empties as the block runs, the minutes left inside it; which round, or BREAK, beside it
+        const FocusRun& f = Focus();
+        bool on = f.On(), paused = on && f.end <= 0;
+        double left = !on ? focusMin * 60.0 : paused ? f.held : (std::max)(0.0, f.end - now);
+        float k = on && f.len > 0 ? anim::Clamp01((float)(left / f.len)) : 1;
         D2D1_POINT_2F o = tiny ? D2D1_POINT_2F{cx, mid} : D2D1_POINT_2F{r.left + kPad + 13, mid};
         c.Ring(o, 13, t.text.Alpha(0.14f), 2.5f);
-        if (running || paused) c.Arc(o, 13, -1.5708f, 6.2832f * k, paused ? t.textDim : t.accentHi, 2.5f);
+        if (on) c.Arc(o, 13, -1.5708f, 6.2832f * k, paused ? t.textDim : f.rest ? t.text : t.accentHi, 2.5f); // a break in plain ink: told apart when there's only the ring
         std::wstring mins = std::to_wstring((int)std::ceil(left / 60));
-        if (running || paused) c.Text(mins, Rect(o.x - 12, mid - 8, 24, 16), Weight::Semi, 11, t.text, Align::Center);
+        if (on) c.Text(mins, Rect(o.x - 12, mid - 8, 24, 16), Weight::Semi, 11, t.text, Align::Center);
         else c.Icon(glyph::SysStopwatch, o, 15, t.textDim);
-        if (!tiny) {
-            float tx = o.x + 20;
-            c.Text(running ? mins + L" min" : paused ? L"Paused" : L"Focus", Rect(tx, large ? mid - 15 : r.top, r.right - kPad - tx, large ? 16 : Height(r)), Weight::Semi, 12.5f, t.text);
-            if (large) c.Text(running ? L"Click to pause" : paused ? L"Click to carry on" : std::to_wstring(focusMin) + L" minutes, then a break", Rect(tx, mid + 1, r.right - kPad - tx, 14), Weight::Regular, 10.5f, t.textDim);
-        }
+        if (tiny) break;
+        float tx = o.x + 20, tw = r.right - kPad - tx;
+        std::wstring top = paused ? std::wstring(L"Paused") : on ? mins + L" min" : std::wstring(L"Focus"), under;
+        if (large) under = paused ? L"Click to carry on" : on ? L"Click to pause" : std::to_wstring(focusMin) + L" min, " + std::to_wstring(breakMin) + L" min break";
+        else if (on) under = FocusWord();
+        if (large && on) top += L"  \u00b7  " + FocusWord();
+        c.Text(top, under.empty() ? Rect(tx, r.top, tw, Height(r)) : Rect(tx, mid - 15, tw, 16), Weight::Semi, 12.5f, t.text);
+        if (!under.empty()) c.Text(under, Rect(tx, mid + 1, tw, 14), Weight::Regular, 10.5f, t.textDim);
         break;
     }
     case kWgWater: {
@@ -322,10 +336,20 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
         c.Icon(glyph::SysEmoji, {cx, mid}, 19, t.textDim);
         break;
     case kWgFiles: {
+        if (GoingWords g = Going(); !g.name.empty()) { // how much has come and how fast: browsers don't say how much there is
+            if (tiny) c.Icon(glyph::Down, {cx, mid - 4}, 17, t.accentHi), badge(g.size, t.text);
+            else {
+                std::wstring came = g.size + L" \u00b7 " + g.speed;
+                if (TextW(Widest(came), Weight::Regular, 10.5f) > Width(r) - 2 * kPad - 26) came = g.speed; // no room for both: the size is in its tip
+                lines(glyph::Down, t.accentHi, g.name, came);
+            }
+            break;
+        }
+        bool mine = !files.empty() && IsEqualGUID(filesOf, FOLDERID_Downloads); // the folder widget's panel borrows the list
         if (tiny) {
             c.Icon(glyph::SysDownload, {cx, mid}, 18, t.textDim);
-        } else if (!large || files.empty()) {
-            lines(glyph::SysDownload, t.textDim, files.empty() ? L"Downloads" : files.front().name, large ? L"Downloads" : L"");
+        } else if (!large || !mine) {
+            lines(glyph::SysDownload, t.textDim, mine ? files.front().name : L"Downloads", large ? L"Downloads" : L"");
         } else { // the three newest, as their icons
             c.Icon(glyph::SysDownload, {r.left + kPad + 10, mid}, 18, t.textDim);
             float x = r.left + kPad + 26;
@@ -351,14 +375,14 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
         FILETIME ft;
         GetSystemTimeAsFileTime(&ft);
         int64_t unixNow = (int64_t)((((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000000ULL - 11644473600ULL);
-        std::vector<sys::cal::Event> today = cals.Day(st.wYear, st.wMonth, st.wDay);
+        std::vector<sys::cal::Event> today = Cals().Day(st.wYear, st.wMonth, st.wDay);
         const sys::cal::Event* next = nullptr;
         for (const auto& e : today)
             if (!e.allDay && e.end > unixNow) {
                 next = &e;
                 break;
             }
-        std::wstring when, what = next ? next->title : cals.Linked() ? L"Nothing else today" : L"Connect a calendar";
+        std::wstring when, what = next ? next->title : Cals().Linked() ? L"Nothing else today" : L"Connect a calendar";
         if (next) {
             ULONGLONG u = ((ULONGLONG)next->start + 11644473600ULL) * 10000000ULL;
             FILETIME f = {(DWORD)u, (DWORD)(u >> 32)};
@@ -449,10 +473,10 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
             int glyph;
             bool on, can;
         };
-        bool micOff = mic && mic->Ready() && mic->Muted();
+        const bool micOff = toggles.micMuted;
         const Tg tg[6] = {{radios.WifiOn() ? glyph::Wifi : glyph::WifiOff, radios.WifiOn(), radios.HasWifi()}, {radios.BtOn() ? glyph::Bluetooth : glyph::BluetoothOff, radios.BtOn(), radios.HasBt()},
-                          {glyph::Dnd, dnd, true}, {glyph::NightLight, sys::NightLightOn(), sys::NightLightAvailable()},
-                          {glyph::Eco, sys::SaverOn(), true}, {micOff ? glyph::MicOff : glyph::Mic, !micOff, mic && mic->Ready()}};
+                          {glyph::Dnd, dnd, true}, {glyph::NightLight, toggles.nightOn, toggles.nightCan},
+                          {glyph::Eco, toggles.saverOn, true}, {micOff ? glyph::MicOff : glyph::Mic, !micOff, toggles.micReady}};
         int n = large ? 6 : 4;
         float bw = (Width(r) - 2 * 6) / n;
         for (int i = 0; i < n; ++i) {
@@ -464,9 +488,9 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
             if (i == 0) radios.SetWifi(!tg[i].on);
             else if (i == 1) radios.SetBt(!tg[i].on);
             else if (i == 2) SetQuiet(!dnd);
-            else if (i == 3) sys::SetNightLight(!tg[i].on);
-            else if (i == 4) sys::SetSaver(!tg[i].on);
-            else if (mic) mic->SetMuted(!micOff);
+            else if (i == 3) SetNight(!tg[i].on);
+            else if (i == 4) SetSaver(!tg[i].on);
+            else SetMicMuted(!micOff);
             Redraw();
         }
         break;
@@ -477,20 +501,20 @@ void Bar::DrawWg(const Theme& t, int kind, int size, const D2D1_RECT_F& r, bool 
             c.Icon(g, {cx, mid - 4}, 17, t.text);
             badge(std::to_wstring((int)std::lround(volShown * 100)), t.textDim);
             if (live)
-                if (float n = ui.Wheel(r); n != 0 && spk) volShown = anim::Clamp01(spk->Level() + n * 0.02f), spk->SetLevel(volShown);
+                if (float n = ui.Wheel(r); n != 0 && spk) SetVol(spk->Level() + n * 0.02f);
             break;
         }
         D2D1_RECT_F ib = Rect(r.left + 4, mid - 14, 28, 28); // the speaker mutes
         Ui::Hit mh = live ? ui.Button(Ui::Id("wg.vol.mute"), ib) : Ui::Hit{};
         if (mh.hover) c.Fill(ib, 14, t.text.Alpha(0.08f));
         c.Icon(g, {ib.left + 14, mid}, 17, t.text);
-        if (mh.clicked && spk) spk->SetMuted(!muteShown), muteShown = !muteShown;
+        if (mh.clicked) SetSpkMuted(!muteShown);
         D2D1_RECT_F rail = Rect(ib.right + 4, large ? mid - 8 : mid - 2, r.right - kPad - ib.right - 4, 4);
         float v = volShown;
         constexpr float kVolThumb = 5;
-        if (live && ui.Slider(Ui::Id("wg.vol"), Inset(rail, kVolThumb, -8), v, false) && spk) spk->SetLevel(v), volShown = v;
+        if (live && ui.Slider(Ui::Id("wg.vol"), Inset(rail, kVolThumb, -8), v, false)) SetVol(v);
         if (live)
-            if (float n = ui.Wheel(r); n != 0 && spk) volShown = anim::Clamp01(spk->Level() + n * 0.02f), spk->SetLevel(volShown);
+            if (float n = ui.Wheel(r); n != 0 && spk) SetVol(spk->Level() + n * 0.02f);
         c.Fill(rail, 2, t.text.Alpha(0.14f));
         c.Fill(Rect(rail.left, rail.top, (std::max)(4.0f, Width(rail) * volShown), 4), 2, muteShown ? t.textDim : t.accentHi);
         c.Dot({w::ThumbAt(rail.left, rail.right, kVolThumb, volShown), rail.top + 2}, kVolThumb, t.text);
@@ -578,31 +602,30 @@ void Bar::WgClick(int kind, bool right, float cx) {
         case faces::Act::kTray: Anchor(cx, false), SetPanel(trayOpen ? Panel::None : Panel::Tray); break;
         default: break;
         }
+        SyncBell();
         FaceTick(); // a timer or stopwatch just started: its ticks start with it
         Redraw();
         return;
     }
-    double now = (double)GetTickCount64() / 1000;
     switch (kind) {
     case kWgBin:
         if (right) PostMessageW(hwnd, WM_APP_MENU, 2, 0); // its menu, after the frame
         else ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
         break;
     case kWgStats:
-        if (right) ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    case kWgNet:
+        if (right) After({.what = Do::Open, .key = L"taskmgr.exe"});
         else OpenWidget(kind, cx);
         break;
-    case kWgFocus: {
-        bool running = focusEnd > 0, paused = !running && focusLeft > 0;
-        if (right) focusEnd = focusLeft = 0, KillTimer(hwnd, kFocusTimer), Redraw(); // reset
-        else if (running) focusLeft = (std::max)(0.0, focusEnd - now), focusEnd = 0, KillTimer(hwnd, kFocusTimer), Redraw(); // pause
-        else focusEnd = now + (paused ? focusLeft : focusMin * 60.0), focusLeft = 0, StepFocus(); // start, or carry on
+    case kWgFocus:
+        if (right) FocusStop();
+        else FocusToggle();
         break;
-    }
     case kWgWater:
+        StepWater(); // the first one after midnight counts from none
         water = (std::clamp)(water + (right ? -1 : 1), 0, 99); // click: one more; right click: one less
-        prefs::SaveNum(L"WaterCount", water), prefs::SaveNum(L"WaterDay", WgToday());
-        Redraw();
+        prefs::SaveNum(L"WaterCount", water), prefs::SaveNum(L"WaterDay", waterDay);
+        for (Bar* b : Docks()) b->water = water, b->waterDay = waterDay, b->Redraw(); // one day's count, whichever screen it was clicked on
         break;
     case kWgPicker:
         if (!right) sys::picker::Start(hwnd, WM_APP_PICK);
@@ -618,7 +641,7 @@ void Bar::WgClick(int kind, bool right, float cx) {
         else OpenWidget(kind, cx);
         break;
     case kWgCalendar:
-        if (cals.Linked() && !right) OpenWidget(kind, cx);
+        if (Cals().Linked() && !right) OpenWidget(kind, cx);
         else Anchor(cx, false), SetPanel(calOpen ? Panel::None : Panel::Calendar); // the full calendar, which also connects one
         break;
     case kWgToggles:
@@ -626,7 +649,7 @@ void Bar::WgClick(int kind, bool right, float cx) {
         break;
     case kWgAudio:
         if (right) OpenQuick(3, cx); // where the sound goes, and every app's level
-        else if (spk) spk->SetMuted(!muteShown), muteShown = !muteShown, Redraw();
+        else SetSpkMuted(!muteShown);
         break;
     case kWgSearch:
         Anchor(W / 2, false);
@@ -643,11 +666,9 @@ void Bar::WgClick(int kind, bool right, float cx) {
             OpenWidget(kind, cx);
         }
         break;
-    case kWgNet:
-        ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
-        break;
     case kWgBattery:
-        ShellExecuteW(nullptr, L"open", L"ms-settings:batterysaver", nullptr, nullptr, SW_SHOWNORMAL);
+        if (status.battery && !right) OpenWidget(kind, cx);
+        else After({.what = Do::Open, .key = L"ms-settings:powersleep"}); // no battery: nothing for a panel to say
         break;
     case kWgPhoto:
         if (right) PickPhoto();

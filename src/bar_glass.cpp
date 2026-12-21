@@ -66,9 +66,10 @@ struct Bar::Glass {
 };
 
 bool Bar::OpenGlass() {
+    std::unique_ptr<Glass> g;
     try {
         if (!EnsureQueue()) return false;
-        auto g = std::make_unique<Glass>();
+        g = std::make_unique<Glass>();
         BOOL hostBackdrop = TRUE; // windows 11: without this the backdrop brush stays transparent, no blur
         DwmSetWindowAttribute(hwnd, kUseHostBackdrop, &hostBackdrop, sizeof(hostBackdrop));
         g->comp = WUC::Compositor();
@@ -105,6 +106,11 @@ bool Bar::OpenGlass() {
         glass = g.release();
         return true;
     } catch (...) {
+        try { // closed, not just dropped: a target left half made keeps the window, and the next try would fail on it
+            if (g && g->target) g->target.Close();
+            if (g && g->comp) g->comp.Close();
+        } catch (...) {
+        }
         BOOL off = FALSE;
         DwmSetWindowAttribute(hwnd, kUseHostBackdrop, &off, sizeof(off));
         return false; // no composition: the caller falls back to the plain path
@@ -273,12 +279,43 @@ void Bar::SampleShade() { // two thin bands beside the bars, never under them: w
     if (std::fabs(top - shadeTop) > 0.04f || std::fabs(bot - shadeBot) > 0.04f) shadeTop = top, shadeBot = bot, Redraw();
 }
 
-void Bar::SampleBehind() { // read once as a panel opens, before the island covers that spot; never per frame
-    if (!Frosted()) {
-        glassShade = 0;
-        return;
-    }
-    LONG half = (LONG)(kSetW * scale / 2), cx = (monitor.left + monitor.right) / 2;
-    RECT r = {cx - half, monitor.bottom - winPxH, cx + half, monitor.bottom - barPx - 2}; // where panels grow, above the row
-    glassShade = TintFor(Brightness(r));
+namespace {
+constexpr float kLumSteps = 1000; // a brightness travels as a whole number in the message
+constexpr float kHidePart = 0.12f; // of the spot under the rising panel: less than this barely moves its average
+constexpr float kHideFade = 0.15f; // the editor's or the tour's dim, this far in: the screen no longer reads as itself
+}
+
+void Bar::SampleBehind() { // a panel opens: it starts out as the dock is tinted, and the next frame has its own spot read
+    behindWanted = Frosted();
+    behindHid.reset(), ++behindNth; // an answer still on its way was for another panel
+    glassTo = !behindWanted ? 0 : ClearDock() && DarkInk() ? 1 - shadeBotNow : shadeBotNow; // a clear dock's shade says white page or dark, never which of the two needs the frost
+    if (Grown() < 0.5f) glassShade = glassTo; // nothing showing yet: no ease from the last panel's
+}
+
+bool Bar::HidesBehind() const {
+    if (FullPass()) return (std::max)(studioK, tourK) > kHideFade;
+    D2D1_RECT_F c = CardOnScreen();
+    float w = (std::min)(c.right, behindR.right) - (std::max)(c.left, behindR.left), h = (std::min)(c.bottom, behindR.bottom) - (std::max)(c.top, behindR.top);
+    return w > 0 && h > 0 && w * h > kHidePart * Width(behindR) * Height(behindR);
+}
+
+void Bar::AskBehind() { // read once, on a worker, before the island covers that spot: a screen read waits for the compositor, and the panel's first frames can't
+    behindWanted = false;
+    behindR = editing ? StudioRect() : CardRest();
+    if (!Frosted() || behindR.right <= behindR.left || HidesBehind()) return; // another panel still folding away over it: the dock's own shade does
+    POINT a = ToScreen({behindR.left, behindR.top}), b = ToScreen({behindR.right, behindR.bottom});
+    RECT px = {(std::max)(a.x, monitor.left), (std::max)(a.y, monitor.top), (std::min)(b.x, monitor.right), (std::min)(b.y, monitor.bottom)};
+    if (px.right <= px.left || px.bottom <= px.top) return;
+    behindHid = std::make_shared<std::atomic<bool>>(false);
+    std::thread([h = hwnd, px, hid = behindHid, nth = behindNth] {
+        float lum = Brightness(px);
+        if (!*hid) PostMessageW(h, WM_APP_SHADE, (WPARAM)std::lround(lum * kLumSteps), (LPARAM)nth); // the panel got there first: it would have measured itself
+    }).detach();
+}
+
+void Bar::TakeBehind(WPARAM wp, LPARAM lp) {
+    if ((UINT)lp != behindNth || !Frosted()) return; // another panel opened since, or the glass went
+    behindHid.reset();
+    glassTo = TintFor((float)wp / kLumSteps);
+    if (AnyOpen()) Redraw(); // eased in from the dock's shade
 }

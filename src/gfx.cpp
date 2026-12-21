@@ -13,6 +13,9 @@
 
 namespace {
 
+constexpr float kRealFiner = 0.7f; // a realization drawn at a tolerance this much finer than it was made for is made again
+constexpr size_t kMaxReals = 24; // an open panel's outline and its passes
+
 struct FmtEntry {
     uint64_t key; // packed weight/size/align, see TextFmt
     ComPtr<IDWriteTextFormat> format;
@@ -23,8 +26,9 @@ struct State {
     ComPtr<IDWriteFactory5> dw;
     ComPtr<IWICImagingFactory> wic;
     ComPtr<IDWriteFontCollection1> textFonts, iconLine, iconFill; // private bundled fonts, not installed
+    ComPtr<IDWriteFontCollection1> lyricFonts; // the lyrics' rounder face, made the first time they show
     std::wstring textFam = L"Segoe UI Variable Text"; // fallback if outfit fails to load
-    std::wstring lineFam, fillFam;
+    std::wstring lineFam, fillFam, lyricFam;
     std::vector<FmtEntry> formats; // few entries, linear scan is fine
     ComPtr<IDWriteInMemoryFontFileLoader> mem; // serves fonts straight from the exe image
 };
@@ -122,14 +126,28 @@ DWRITE_TEXT_ALIGNMENT ToDw(Align a) {
 
 namespace gfx {
 
-ComPtr<ID2D1Bitmap> BakeBlur(ID2D1DeviceContext* ctx, ID2D1Bitmap1* source, float sigma) {
-    ComPtr<ID2D1Effect> blur;
+ComPtr<ID2D1Bitmap> BakeBlur(ID2D1DeviceContext* ctx, ID2D1Bitmap1* source, float sigma, UINT most) {
+    ComPtr<ID2D1Effect> blur, fit;
     ComPtr<ID2D1Bitmap1> out;
     ComPtr<ID2D1Image> was;
     D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    if (FAILED(ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) || FAILED(ctx->CreateBitmap(source->GetPixelSize(), nullptr, 0, bp, &out))) return nullptr;
-    blur->SetInput(0, source);
+    const D2D1_SIZE_U full = source->GetPixelSize();
+    D2D1_SIZE_U size = full;
+    const UINT side = (std::max)(full.width, full.height);
+    if (most && side > most) { // a heavy blur holds no detail: small from the start, it and its scratch textures take a fraction of the memory
+        const float k = (float)most / (float)side;
+        size = D2D1::SizeU((std::max)(1u, (UINT)std::lround((float)full.width * k)), (std::max)(1u, (UINT)std::lround((float)full.height * k)));
+        sigma *= k; // as soft as it would be at full size
+        if (FAILED(ctx->CreateEffect(CLSID_D2D1Scale, &fit))) return nullptr;
+        fit->SetInput(0, source);
+        fit->SetValue(D2D1_SCALE_PROP_SCALE, D2D1::Vector2F((float)size.width / (float)full.width, (float)size.height / (float)full.height));
+        fit->SetValue(D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        fit->SetValue(D2D1_SCALE_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+    }
+    if (FAILED(ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) || FAILED(ctx->CreateBitmap(size, nullptr, 0, bp, &out))) return nullptr;
+    if (fit) blur->SetInputEffect(0, fit.Get());
+    else blur->SetInput(0, source);
     blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, sigma);
     blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD); // no dark fade at edges
     float dx, dy;
@@ -154,9 +172,13 @@ bool Init(const std::wstring& fontDir) {
     if (g) return true;
     g = new State();
     D2D1_FACTORY_OPTIONS opts = {};
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory3), &opts, &g->d2d))) return false; // ui thread only
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory5), &g->dw))) return false; // shared = system font cache
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g->wic)))) return false; // needs CoInitialize first
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory3), &opts, &g->d2d)) || // ui thread only
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory5), &g->dw)) || // shared = system font cache
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g->wic)))) { // needs CoInitialize first
+        delete g; // half made: the next try starts over instead of finding it "done"
+        g = nullptr;
+        return false;
+    }
 
     if (SUCCEEDED(g->dw->CreateInMemoryFontFileLoader(&g->mem)) && FAILED(g->dw->RegisterFontFileLoader(g->mem.Get())))
         g->mem.Reset();
@@ -177,8 +199,7 @@ bool Init(const std::wstring& fontDir) {
 
 void Shutdown() {
     if (g && g->mem) g->dw->UnregisterFontFileLoader(g->mem.Get());
-    delete g;
-    g = nullptr;
+    // the rest stays for the process to take with it: a worker may still be in the middle of a decode
 }
 
 void Settle(ID3D11Device* d) {
@@ -193,13 +214,15 @@ void Settle(ID3D11Device* d) {
     if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&dx)))) dx->Trim(); // drops the driver's internal buffers
 }
 
-void GiveBack() {
+void GiveHeap() {
     HEAP_OPTIMIZE_RESOURCES_INFORMATION info{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};
     HeapSetInformation(nullptr, HeapOptimizeResources, &info, sizeof(info)); // decommit free heap blocks
-    SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0); // then trim what's left idle
 }
 
+void GivePages() { SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0); }
+
 ComPtr<IWICBitmapSource> FromShellBitmap(HBITMAP hb) { // usually premultiplied, but some icons come straight: taken as premultiplied, their edges glow white
+    if (!g) return nullptr; // as Decode
     WICBitmapAlphaChannelOption opt = WICBitmapUsePremultipliedAlpha;
     DIBSECTION ds{};
     if (GetObjectW(hb, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32) {
@@ -228,6 +251,12 @@ IDWriteTextFormat* TextFmt(Weight weight, float size, Align align) {
     return Cached(key, g->textFonts.Get(), g->textFam, (DWRITE_FONT_WEIGHT)weight, size, ToDw(align)); // outfit, as astraeus island; windows' own face if the embedded one failed
 }
 
+IDWriteTextFormat* LyricFmt(float size) {
+    if (!g->lyricFonts && (g->lyricFonts = LoadRes({208}))) g->lyricFam = FirstFam(g->lyricFonts.Get(), L"Nunito"); // only once a song's words are up
+    if (!g->lyricFonts) return TextFmt(Weight::Semi, size, Align::Left);
+    uint64_t key = (1ull << 62) | (uint64_t)(size * 10) << 8; // bit 62 keeps lyrics apart from text and icon keys
+    return Cached(key, g->lyricFonts.Get(), g->lyricFam, DWRITE_FONT_WEIGHT_EXTRA_BOLD, size, DWRITE_TEXT_ALIGNMENT_LEADING);
+}
 
 IDWriteTextFormat* SysIconFmt(float size) { // windows' own icon font: the glyphs our subset doesn't carry
     uint64_t key = (1ull << 61) | (uint64_t)(size * 10) << 8;
@@ -261,7 +290,7 @@ static ComPtr<IWICBitmapSource> Finish(IWICBitmapFrameDecode* frame, UINT maxPx)
 }
 
 ComPtr<IWICBitmapSource> Decode(const uint8_t* data, size_t size, UINT maxPx) {
-    if (!data || size == 0) return nullptr;
+    if (!g || !data || size == 0) return nullptr; // no g: a worker still reading icons as the bar leaves
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -294,6 +323,7 @@ static ComPtr<IWICBitmapSource> FastDecode(IWICBitmapFrameDecode* frame, UINT ma
 }
 
 ComPtr<IWICBitmapSource> DecodeFile(const wchar_t* path, UINT maxPx) {
+    if (!g) return nullptr; // as Decode: a worker still reading as the bar leaves
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(g->wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return nullptr;
@@ -314,6 +344,7 @@ Canvas::Canvas(ID2D1RenderTarget* target) : rt(target) {
     D2D1_STROKE_STYLE_PROPERTIES p = {D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, // round caps for arcs and lines
                                       D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f};
     gfx::D2D()->CreateStrokeStyle(p, nullptr, 0, &rndCaps);
+    rt->QueryInterface(IID_PPV_ARGS(&dc1)); // windows 8.1 and later: geometry realizations
 }
 
 ID2D1SolidColorBrush* Canvas::Brush(Color c) {
@@ -362,8 +393,47 @@ void Canvas::Arc(D2D1_POINT_2F c, float r, float from, float sweep, Color color,
     rt->DrawGeometry(path.Get(), Brush(color), width, rndCaps.Get());
 }
 
-void Canvas::FillGeometry(ID2D1Geometry* geometry, Color c) {
-    rt->FillGeometry(geometry, Brush(c));
+void Canvas::FillGeometry(ID2D1Geometry* geometry, Color c, bool kept) { FillGeo(geometry, Brush(c), kept); }
+
+ID2D1GeometryRealization* Canvas::Realize(ID2D1Geometry* geo, float stroke, ID2D1StrokeStyle* style) {
+    if (!dc1 || !geo) return nullptr;
+    D2D1_MATRIX_3X2_F m;
+    float dx = 96, dy = 96;
+    rt->GetTransform(&m);
+    rt->GetDpi(&dx, &dy);
+    float tol = D2D1::ComputeFlatteningTolerance(*D2D1::Matrix3x2F::ReinterpretBaseType(&m), dx, dy); // as fine as a plain draw at this scale
+    Real* hit = nullptr;
+    for (Real& e : reals)
+        if (e.geo.Get() == geo && e.stroke == stroke && e.style == style) hit = &e;
+    if (!hit) { // first sight: drawn the plain way. a shape that changes every frame (the panel dropping) never pays for a realization
+        if (reals.size() >= kMaxReals) reals.erase(reals.begin()); // oldest out: a handful are live at once
+        reals.push_back({geo, nullptr, stroke, style, tol, frame});
+        return nullptr;
+    }
+    if (hit->real && tol >= hit->tol * kRealFiner) { // drawn no bigger than it was made for
+        hit->lastUse = frame;
+        return hit->real.Get();
+    }
+    if (!hit->real && hit->lastUse == frame) return nullptr; // seen again within the same frame: still no sign it lasts
+    ComPtr<ID2D1GeometryRealization> made;
+    HRESULT hr = stroke > 0 ? dc1->CreateStrokedGeometryRealization(geo, tol, stroke, style, &made) : dc1->CreateFilledGeometryRealization(geo, tol, &made);
+    hit->lastUse = frame;
+    if (FAILED(hr)) return nullptr;
+    hit->real = made;
+    hit->tol = tol;
+    return made.Get();
+}
+
+void Canvas::FillGeo(ID2D1Geometry* geo, ID2D1Brush* b, bool kept) {
+    if (!geo || !b) return;
+    if (ID2D1GeometryRealization* r = kept ? Realize(geo, 0, nullptr) : nullptr) dc1->DrawGeometryRealization(r, b);
+    else rt->FillGeometry(geo, b);
+}
+
+void Canvas::StrokeGeo(ID2D1Geometry* geo, ID2D1Brush* b, float width, ID2D1StrokeStyle* style, bool kept) {
+    if (!geo || !b) return;
+    if (ID2D1GeometryRealization* r = kept ? Realize(geo, width, style) : nullptr) dc1->DrawGeometryRealization(r, b);
+    else rt->DrawGeometry(geo, b, width, style);
 }
 
 namespace {
@@ -389,6 +459,7 @@ uint64_t HashText(const std::wstring& s, const void* f, float w, float h, float 
 
 constexpr size_t kMaxGrad = 96; // gradient cache cap, wiped when full
 constexpr uint32_t kLayTtl = 240; // frames a layout may sit unused before eviction
+constexpr uint32_t kRealTtl = 90; // frames a realization may sit unused: a panel that moved on leaves its old outline behind
 
 }
 
@@ -442,6 +513,15 @@ void Canvas::NewFrame() {
         if (frame - it->second.lastUse > kLayTtl) it = layouts.erase(it); // evict unused after ttl
         else ++it;
     }
+    std::erase_if(reals, [this](const Real& e) { return frame - e.lastUse > kRealTtl; });
+}
+
+void Canvas::Forget() {
+    layouts.clear(); // they expire by frames drawn, and at rest almost none are
+    reals.clear();
+    grads.clear();
+    glows.clear(); // kept over a cleared d2d cache, they come back flat
+    bmpBrushes.clear();
 }
 
 void Canvas::FillV(const D2D1_RECT_F& r, float radius, Color top, Color bottom) {
@@ -457,8 +537,8 @@ void Canvas::FillH(const D2D1_RECT_F& r, float radius, Color left, Color right) 
     if (auto* b = Gradient(left, right, false, r)) rt->FillRoundedRectangle({r, radius, radius}, b);
 }
 
-void Canvas::FillGeoV(ID2D1Geometry* geometry, const D2D1_RECT_F& bounds, Color top, Color bottom) {
-    if (auto* b = Gradient(top, bottom, true, bounds)) rt->FillGeometry(geometry, b);
+void Canvas::FillGeoV(ID2D1Geometry* geometry, const D2D1_RECT_F& bounds, Color top, Color bottom, bool kept) {
+    if (auto* b = Gradient(top, bottom, true, bounds)) FillGeo(geometry, b, kept);
 }
 
 void Canvas::Glow(D2D1_POINT_2F center, float rx, float ry, Color c) {
@@ -481,9 +561,7 @@ void Canvas::Glow(D2D1_POINT_2F center, float rx, float ry, Color c) {
     rt->FillEllipse({center, rx, ry}, it->second.Get());
 }
 
-void Canvas::StrokeGeo(ID2D1Geometry* geometry, Color c, float width) {
-    rt->DrawGeometry(geometry, Brush(c), width, rndCaps.Get());
-}
+void Canvas::StrokeGeo(ID2D1Geometry* geometry, Color c, float width, bool kept) { StrokeGeo(geometry, Brush(c), width, rndCaps.Get(), kept); }
 
 void Canvas::Say(const std::wstring& s, int glyph, const D2D1_RECT_F& r) {
     D2D1::Matrix3x2F m, inv = *D2D1::Matrix3x2F::ReinterpretBaseType(&wordBase);

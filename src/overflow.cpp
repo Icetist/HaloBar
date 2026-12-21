@@ -83,7 +83,7 @@ bool Find() {
         Sleep(kBuildStepMs);
         ok = Search();
     }
-    ShowWindow(tray, SW_HIDE);
+    if (taskbar::Held()) ShowWindow(tray, SW_HIDE); // given back meanwhile: it stays
     return ok;
 }
 
@@ -157,7 +157,7 @@ void WarmStart() {
 bool WarmStep(bool last) {
     bool ok = chevron || Search();
     if (!ok && !last) return false; // still building: looked at again on the bar's timer, nothing waits
-    if (HWND tray = taskbar::ExplorerTray()) ShowWindow(tray, SW_HIDE);
+    if (HWND tray = taskbar::Held() ? taskbar::ExplorerTray() : nullptr) ShowWindow(tray, SW_HIDE); // given back meanwhile: it stays
     return true;
 }
 

@@ -25,6 +25,11 @@ struct Track {
     double Progress() const;
 };
 
+struct MediaSource { // an app reporting media to windows
+    std::wstring id, app, title, artist;
+    bool playing = false, music = false, followed = false;
+};
+
 class Media {
 public:
     Media();
@@ -41,6 +46,9 @@ public:
     void Seek(double fraction); // fraction of duration, 0..1
     void ToggleShuffle();
     void CycleRepeat();
+    void Sources(std::vector<MediaSource>& out, std::wstring& pinned) const;
+    void Follow(const std::wstring& id); // stay on this app; empty: go back to following whatever's playing
+    void RefreshSources(); // what the others are playing now: asked as their list opens, not kept up the whole time
 private:
     struct Impl;
     std::unique_ptr<Impl> impl; // pimpl keeps winrt headers out

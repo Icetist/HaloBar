@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -226,20 +227,21 @@ std::vector<AppEntry> ListApps() {
     return out;
 }
 
-bool LaunchApp(const AppEntry& a, bool admin) {
-    const std::wstring target = Target(a);
+bool LaunchApp(const AppEntry& a, bool admin) { // false only with nothing to start: the launch itself goes on without us
+    std::wstring target = Target(a);
     if (target.empty()) return false;
     AllowSetForegroundWindow(ASFW_ANY);  // the bar is foreground-less; let the new app take focus
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_ASYNCOK;  // never block the ui thread on the launch
-    sei.lpVerb = admin ? L"runas" : nullptr; // runas asks for elevation; null takes the item's default verb
-    sei.lpFile = target.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&sei)) { // also false when the uac prompt is declined
-        OutputDebugStringW(L"[apps] launch failed\n");
-        return false;
-    }
+    std::thread([target = std::move(target), admin] { // a cold shell takes seconds to start the first app: never on the ui thread
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); // the shell wants an sta
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;  // the thread ends right after: the launch is finished here
+        sei.lpVerb = admin ? L"runas" : nullptr; // runas asks for elevation; null takes the item's default verb
+        sei.lpFile = target.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei)) OutputDebugStringW(L"[apps] launch failed\n"); // also when the uac prompt is declined
+        if (SUCCEEDED(hr)) CoUninitialize();
+    }).detach();
     return true;
 }
 

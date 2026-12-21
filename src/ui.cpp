@@ -13,7 +13,7 @@ constexpr float kPi = 3.14159265f;
 void Ui::Begin(Canvas& c, const Input& input, float frameDt, double time) {
     canvas = &c;
     in = input;
-    dt = frameDt;
+    dt = real = frameDt;
     now = time;
     animating = false; // widgets set these again during the frame
     ambient = false;
@@ -135,13 +135,13 @@ uint32_t Ui::Id(const char* s, int index) {
     return (h ^ (uint32_t)index) * 16777619u; // fold index in for repeated widgets
 }
 
-float Ui::Smooth(uint32_t id, float target, float rate) {
+float Ui::Smooth(uint32_t id, float target, float rate, float eps) {
     auto it = values.find(id);
     if (it == values.end()) {
         values[id] = target; // first sight snaps, no intro animation
         return target;
     }
-    if (anim::Approach(it->second, target, rate, dt)) animating = true; // still moving, request another frame
+    if (anim::Approach(it->second, target, rate, dt, eps)) animating = true; // still moving, request another frame
     return it->second;
 }
 
@@ -155,7 +155,7 @@ float Ui::Soft(uint32_t id, float target) {
 float Ui::Env(uint32_t id, float target) {
     auto it = values.find(id);
     if (it == values.end()) it = values.emplace(id, 0.0f).first;
-    anim::Approach(it->second, target, target > it->second ? 26.0f : 4.0f, dt, 0.002f); // envelope: fast attack, slow release
+    anim::Approach(it->second, target, target > it->second ? 26.0f : 4.0f, real, 0.002f); // envelope: fast attack, slow release, in real time however few frames it gets
     return it->second;
 }
 
@@ -174,7 +174,7 @@ Ui::Hit Ui::Button(uint32_t id, const D2D1_RECT_F& r) {
         claimed = true; // tells drawer the press was consumed
     }
     h.down = active == id && in.down;
-    if (active == id && in.released) h.clicked = Inside(r, in.mouse); // click only if released inside
+    if (active == id && in.released && !in.lost) h.clicked = Inside(r, in.mouse); // click only if released inside
     if (h.hover) hand = true; // hand cursor
     if (id == fire) h.clicked = true, animating = true; // the keyboard or a reader pressed it: what it changed shows next frame
     if (id == focus && keyHeld) h.down = h.hover = true;
@@ -205,6 +205,7 @@ float Ui::Wheel(const D2D1_RECT_F& r) {
 bool Ui::Hold(uint32_t id, const D2D1_RECT_F& r, float seconds, float& progress) {
     Hit h = Button(id, r);
     progress = 0;
+    if (h.clicked && said && id == fire) return true; // a reader's press is the whole answer. a key's isn't: a quick tap mustn't pass for a hold
     if (!h.down || !h.hover) {
         holdT.erase(id); // released or slid off, reset
         return false;

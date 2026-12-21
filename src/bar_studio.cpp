@@ -213,6 +213,7 @@ void Bar::SetDock(int prefs::Settings::*field, const wchar_t* name, int value) {
         b->SampleShade(); // a clear dock reads its ink off the wallpaper
         b->Redraw();
     }
+    if (field == &prefs::Settings::mods) AskLive(); // the workspaces are read only while they show
     if (field == &prefs::Settings::launcher) SyncKeyHook(); // the win key opens the launcher or windows' start
     if (field == &prefs::Settings::wgSplit || field == &prefs::Settings::dockBodyApps)
         for (Bar* b : Docks()) b->SyncAppHere(), b->SyncCtx(); // the windows watched for it, or let go; the set and the body for where it is
@@ -269,6 +270,7 @@ void Bar::StudioLoad(const std::vector<int>& s) {
     if (!appsSame) SaveSet(true);
     SyncWidgets();
     Redraw();
+    ShareSlots();
 }
 
 bool Bar::StudioHistory(const Theme& t, D2D1_POINT_2F at) { // two round chips, the arrows in the accent; greyed with nothing to step to
@@ -382,7 +384,7 @@ void Bar::StudioPanel(const Theme& t, const D2D1_RECT_F& r) {
     float y = in.top + kHeadH + kGap;
     static const wchar_t* const kTabs[] = {L"Dock", L"Widgets", L"Clock and start"};
     int picked = Segmented(ui, t, "st.tabs", Rect(in.left, y, (std::min)(kTabsW, Width(in)), kTabsH), kTabs, 3, studioTab);
-    if (picked >= 0) studioTab = picked, ++studioTabNth;
+    if (picked >= 0) studioTab = picked, ++studioTabNth, StopTyping(); // its fields went with the page
     if (studioTab != 2) { // the body and the widgets can differ over apps: which of the two this edits, the dock showing it
         static const wchar_t* const kCtx[] = {L"On desktop", L"Over apps"};
         float cw = (std::min)(kCtxW, Width(in) - kTabsW - kGap);

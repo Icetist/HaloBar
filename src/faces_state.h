@@ -14,10 +14,15 @@ std::wstring Offset(const std::wstring& city); // "+6h" against here
 
 double TimerLeft(); // seconds
 double TimerLength();
+void TimerLengthChanged(); // its setting was typed: read again
 bool TimerRunning();
+double TimerEndsAt(); // uptime seconds, 0 while it isn't running
+double TimerHeld(); // the seconds it's paused at, -1 while it isn't
+void TimerRestore(double left, bool running); // as it was before the app restarted
 void TimerToggle();
+void TimerStart(int minutes = 0); // afresh, whatever it was doing; with minutes, that's its length from now on
 void TimerReset();
-void TimerCheck(); // rings once when it runs out
+bool TimerCheck(); // true once, as it runs out: the host rings and says so
 
 double WatchSeconds();
 bool WatchRunning();
@@ -47,5 +52,6 @@ void SetLightTheme(bool light);
 
 void DrawPhoto(Canvas& c, const Theme& t, const D2D1_RECT_F& r);
 void NextPhoto();
+void ForgetPhoto(); // its device is going: the gpu copy goes, the pixels stay
 
 }

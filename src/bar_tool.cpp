@@ -18,10 +18,7 @@
 
 namespace {
 
-constexpr float kDot = 7, kDotOn = 20, kDotGap = 7; // a workspace: a dot, the one in front a wider accent pill
-constexpr float kPlus = 18; // the add-a-desktop button
 constexpr float kIconGap = 6; // between a module's icons, and before its text
-constexpr wchar_t kDesksKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 constexpr UINT kPowerLock = 1, kPowerSleep = 2, kPowerOut = 3, kPowerRestart = 4, kPowerOff = 5;
 
 }
@@ -110,20 +107,6 @@ void Bar::SyncClockText() { // formatted once a minute, never per frame
 
 // ---- the top bar ----
 
-void Bar::SyncDesktops() { // windows lists its virtual desktops by id; the one in front is named on its own
-    BYTE ids[16 * 32];
-    BYTE cur[16];
-    DWORD size = sizeof(ids), csize = sizeof(cur);
-    int n = 1, at = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, kDesksKey, L"VirtualDesktopIDs", RRF_RT_REG_BINARY, nullptr, ids, &size) == ERROR_SUCCESS && size >= 16) {
-        n = (int)(size / 16);
-        if (RegGetValueW(HKEY_CURRENT_USER, kDesksKey, L"CurrentVirtualDesktop", RRF_RT_REG_BINARY, nullptr, cur, &csize) == ERROR_SUCCESS && csize == 16)
-            for (int i = 0; i < n; ++i)
-                if (!memcmp(ids + i * 16, cur, 16)) at = i;
-    }
-    if (n != desks || at != desk) desks = n, desk = at, Redraw();
-}
-
 void Bar::SyncUser() { // the signed-in user's name and account picture, for the launcher's foot
     wchar_t name[256];
     DWORD n = 256;
@@ -209,7 +192,7 @@ float Bar::DrawStatus(const Theme& t, float at, float cy, float h, bool dock) {
         int mod;
         float w;
     };
-    Item items[kModCount];
+    Item items[kModCount + 1]; // and the microphone or the camera, while an app has it
     int n = 0;
     auto add = [&](int m, float w) {
         if (Shows(m) && w > 0) items[n++] = {m, w};
@@ -219,6 +202,11 @@ float Bar::DrawStatus(const Theme& t, float at, float cy, float h, bool dock) {
     float keysW = 2 * kItemPad + (std::max)(TextW(lang, Weight::Semi, 11.5f), TextW(langSub, Weight::Regular, 10)); // stacked in the dock, as windows
     std::wstring pct = status.battery && status.percent >= 0 ? std::to_wstring(status.percent) + L"%" : L"";
     SyncClockText();
+    bool micUsed = false, camUsed = false;
+    for (const auto& u : InUse()) micUsed = micUsed || u.mic, camUsed = camUsed || u.cam;
+    int used = micUsed + camUsed;
+    if (dock && used) items[n++] = {kModInUse, ModuleW(L"", used)}; // ahead of the rest: what comes and goes pushes nothing about
+    add(kModDesks, WorkspacesLen()); // the same down the column: dots have no words to turn
     add(kModTray, tray && TrayCount() > 0 ? (hidden ? ModuleW(L"", 1) : 0) + PromotedW() : 0);
     add(kModLang, lang.empty() ? 0 : dock ? keysW : ModuleW(keys, 0));
     add(kModBt, radios.HasBt() ? ModuleW(L"", 1) : 0);
@@ -234,11 +222,13 @@ float Bar::DrawStatus(const Theme& t, float at, float cy, float h, bool dock) {
     auto len = [&](int m, float w) -> float {
         if (!vert) return w;
         if (m == kModTray) return (hidden ? kColRow : 0) + PromotedW();
+        if (m == kModInUse) return kColRow * used;
+        if (m == kModDesks) return w;
         return m == kModClock || m == kModBat ? kColTall : kColRow;
     };
     float total = 0;
     for (int i = 0; i < n; ++i) total += len(items[i].mod, items[i].w) + (i ? kItemGap : 0);
-    for (int m = kModTray; m < kModCount; ++m) modAt[m] = -1;
+    for (float& at0 : modAt) at0 = -1;
     trayR = {};
     if (n == 0) return 0;
 
@@ -259,9 +249,28 @@ float Bar::DrawStatus(const Theme& t, float at, float cy, float h, bool dock) {
             cy = x + l / 2, top = x, h = l;
         }
         float mid = vert ? cy : (r.left + r.right) / 2;
-        modAt[m] = mid;
+        if (m < kModCount) modAt[m] = mid; // nothing opens from the in use icon
         x = (vert ? r.bottom : r.right) + kItemGap;
         switch (m) {
+        case kModInUse: { // lit while it lasts, the app's name under the mouse; a click: windows' list of who may
+            std::wstring said = InUseSays();
+            if (Module(Ui::Id("tb.inuse"), r, false)) After({.what = Do::Open, .key = camUsed ? L"ms-settings:privacy-webcam" : L"ms-settings:privacy-microphone"});
+            ui.Name(said);
+            const int glyphs[] = {micUsed ? glyph::Mic : glyph::Camera, glyph::Camera};
+            for (int k = 0; k < used; ++k) {
+                D2D1_POINT_2F o = vert ? D2D1_POINT_2F{(r.left + r.right) / 2, r.top + kColRow * (k + 0.5f)} : D2D1_POINT_2F{r.left + kItemPad + kBarIcon / 2 + k * (kBarIcon + kIconGap), cy};
+                c.Icon(glyphs[k], o, kBarIcon, t.accentHi, true);
+            }
+            if (!Inside(r, input.mouse)) break;
+            D2D1_RECT_F tr = TipRect(r, (std::min)(TextW(said, Weight::Medium, 12) + 20, 300.0f));
+            c.Fill(tr, 12, t.bg.Alpha(1).Mix(t.text, 0.08f));
+            c.StrokeV(tr, 12, t.hairTop, t.hairBot, 1);
+            c.Text(said, Inset(tr, 10, 0), Weight::Medium, 12, t.text, Align::Center);
+            break;
+        }
+        case kModDesks:
+            DrawWorkspaces(t, r);
+            break;
         case kModTray: { // the chevron to every icon, then the ones kept out in windows' settings
             if (hidden) {
                 trayR = vert ? Rect(r.left, r.top, Width(r), kColRow) : Rect(r.left, top, ModuleW(L"", 1), h);
@@ -329,14 +338,12 @@ float Bar::DrawStatus(const Theme& t, float at, float cy, float h, bool dock) {
         case kModVol:
             if (Module(Ui::Id("tb.vol"), r, qsOpen && qsPage == 3 && std::fabs(anchorX - mid) < 1)) OpenQuick(3, mid);
             icon(VolumeGlyph(volShown, muteShown), r, 0, t.text);
-            if (float notch = ui.Wheel(r); notch != 0 && spk) { // 2% a notch, as windows
-                float v = anim::Clamp01(spk->Level() + notch * 0.02f);
-                spk->SetLevel(v);
-                volShown = v; // shown at once, not at the next poll
-            }
+            if (float notch = ui.Wheel(r); notch != 0 && spk) SetVol(spk->Level() + notch * 0.02f); // 2% a notch, as windows
             break;
         case kModBat: {
-            if (Module(Ui::Id("tb.power"), r, false)) ShellExecuteW(nullptr, L"open", L"ms-settings:powersleep", nullptr, nullptr, SW_SHOWNORMAL);
+            if (Module(Ui::Id("tb.power"), r, wgOpen && wgKind == kWgBattery && std::fabs(anchorX - mid) < 1)) OpenWidget(kWgBattery, mid); // windows' settings are a button in it
+            ui.Name(L"Battery" + (pct.empty() ? L"" : L", " + pct) + (status.charging ? L", plugged in" : L""));
+            if (input.rclick && Inside(r, input.mouse)) After({.what = Do::Open, .key = L"ms-settings:powersleep"});
             if (vert) { // the column: the battery, its level under it
                 c.Icon(BatteryGlyph(status), {(r.left + r.right) / 2, r.top + 12}, kBarIcon, status.charging || status.saver ? t.accentHi : t.text);
                 if (!pct.empty()) c.Text(pct, Rect(r.left - 4, r.top + 21, Width(r) + 8, 14), Weight::Medium, 10, t.textDim, Align::Center);
@@ -456,37 +463,6 @@ void Bar::DrawToolbar(const Theme& t) {
                 }
                 c.PopClip();
             }
-        }
-    }
-
-    // ---- center: the workspaces, a dot each, the one in front a wider accent pill, and a plus to add one ----
-    if (Shows(kModDesks)) {
-        float dotsW = (desks - 1) * (kDot + kDotGap) + kDotOn;
-        float w = 2 * kItemPad + dotsW + 8 + kPlus;
-        D2D1_RECT_F r = Rect(W / 2 - w / 2, top, w, kItemH);
-        D2D1_RECT_F dots = Rect(r.left, top, 2 * kItemPad + dotsW + 4, kItemH);
-        Ui::Hit h = ui.Button(Ui::Id("tb.desks"), dots);
-        float dx = r.left + kItemPad;
-        int pick = -1, close = -1;
-        for (int i = 0; i < desks; ++i) {
-            float on = ui.Smooth(Ui::Id("tb.desk", i), i == desk ? 1.0f : 0, 14);
-            float dw = kDot + (kDotOn - kDot) * on;
-            bool under = input.mouse.y >= top && input.mouse.y < top + kItemH && input.mouse.x >= dx - 4 && input.mouse.x < dx + dw + 4;
-            c.Fill(Rect(dx, cy - kDot / 2, dw, kDot), kDot / 2, t.text.Alpha(under ? 0.7f : 0.4f).Mix(t.accent, on));
-            if (h.clicked && under) pick = i;
-            if (input.rclick && under && desks > 1) close = i;
-            dx += dw + kDotGap;
-        }
-        if (float notch = ui.Wheel(r); notch != 0) pick = (std::clamp)(desk + (notch < 0 ? 1 : -1), 0, desks - 1); // the wheel steps through them
-        D2D1_RECT_F plus = Rect(r.right - kItemPad - kPlus, cy - kPlus / 2, kPlus, kPlus);
-        if (Module(Ui::Id("tb.desk.add"), Inset(plus, -2, -2), false)) Keys({VK_LCONTROL, VK_LWIN, 'D'}); // a new desktop, and straight onto it
-        c.Icon(glyph::Add, {(plus.left + plus.right) / 2, cy}, 15, t.textDim);
-        if (close >= 0) { // windows closes only the desktop in front: go there first, then close it; its windows move next door
-            for (int k = 0; k < std::abs(close - desk); ++k) Keys({VK_LCONTROL, VK_LWIN, close > desk ? (WORD)VK_RIGHT : (WORD)VK_LEFT});
-            Keys({VK_LCONTROL, VK_LWIN, VK_F4});
-        } else if (pick >= 0 && pick != desk) { // windows' own shortcut, once per desktop to cross
-            WORD dir = pick > desk ? VK_RIGHT : VK_LEFT;
-            for (int k = 0; k < std::abs(pick - desk); ++k) Keys({VK_LCONTROL, VK_LWIN, dir});
         }
     }
 
@@ -640,6 +616,7 @@ void Bar::DrawMediaTile(const Theme& t, bool live) { // the song as astraeus' pi
     D2D1_RECT_F pb = Rect(po.x - 13, cy - 13, 26, 26);
     Ui::Hit bh = play ? ui.Button(Ui::Id("weg.media.play"), pb) : Ui::Hit{}; // before the pill's own: the first button under a press takes it
     Ui::Hit h = live ? ui.Button(id, r) : Ui::Hit{};
+    if (live && input.rclick && Inside(r, input.mouse)) PostMessageW(hwnd, WM_APP_MENU, kMenuSong, 0); // the song's menu, after the frame
     if (Vert()) { // a side dock: astraeus' side pill, read like a book spine, cover first, the title turned, the bars last
         constexpr float kArt = 26, kEnd = 7, kBarsIn = 18; // the cover, its margin from the pill's end, the bars' middle from the other end
         float cx = (r.left + r.right) / 2, dir = cfg.edge == 1 ? -1.0f : 1.0f; // left reads bottom to top, right top to bottom
@@ -678,7 +655,7 @@ void Bar::DrawMediaTile(const Theme& t, bool live) { // the song as astraeus' pi
         }
         if (!live || !song) return;
         if (h.clicked && onArt) Player().TogglePlay();
-        else if (h.clicked || (input.rclick && Inside(r, input.mouse))) Anchor(Mid(r), false), SetMediaOpen(!mediaOpen);
+        else if (h.clicked) Anchor(Mid(r), false), SetMediaOpen(!mediaOpen);
         return;
     }
     if (mediaSize == 0) { // small: just the cover, the little bars over its foot; hovered, play or pause
@@ -698,7 +675,6 @@ void Bar::DrawMediaTile(const Theme& t, bool live) { // the song as astraeus' pi
             c.StrokeV(tr, 12, t.hairTop, t.hairBot, 1);
             c.Text(line, Inset(tr, 10, 0), Weight::Medium, 12, t.text, Align::Center);
         }
-        if (live && input.rclick && Inside(r, input.mouse) && song) Anchor(Mid(r), false), SetMediaOpen(!mediaOpen); // right click: the player
         return;
     }
     c.Fill(r, rad, t.text.Alpha(0.05f + 0.05f * hov)); // a pill inside the dock, a shade off it

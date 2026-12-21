@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 
+#include "accent.h"
 #include "gfx.h"
 #include "glyphs.h"
 #include "prefs.h"
@@ -25,7 +26,7 @@ constexpr UINT WM_APP_TRAY = WM_APP + 1, WM_APP_UPD = WM_APP + 2; // the icon's 
 constexpr UINT kTrayId = 1;
 constexpr UINT_PTR kSpinTimer = 1, kUpdateTimer = 2;
 constexpr UINT kUpdateFirstMs = 60 * 1000, kUpdateEveryMs = 6 * 60 * 60 * 1000; // as the dock: a minute in, then a few times a day
-enum class Upd { Idle, Checking, Downloading, Current, Failed, Installed };
+enum class Upd { Idle, Checking, Downloading, Current, Failed, Offline, Unverified, Installed };
 
 constexpr float kW = 252, kPad = 6, kHead = 56, kRow = 38, kSep = 9; // layout in dips, as island's
 const Color kDanger = Color::Rgb(0xFF8A80); // exit's hover tint
@@ -73,7 +74,12 @@ Theme Look() { // the dock's materials, read fresh at each open: dark, light or 
     prefs::Look island = prefs::IslandLook();
     Seed s;
     bool follow = cfg.accent == prefs::Settings::kFollow;
-    if (follow ? island.accentFixed : cfg.accent == 1) s = theme::FromCol(Color::Rgb((uint32_t)(follow ? island.accentHex : cfg.accentHex)));
+    if (follow ? island.accentFixed : cfg.accent == 1) {
+        int hex = follow ? island.accentHex : cfg.accentHex;
+        if (follow ? island.accentWin : cfg.accentWin != 0) // windows' own: asked for now, as nothing watches it while the dock is away
+            if (int now = sys::WinAccent().Read(); now >= 0) hex = now;
+        s = theme::FromCol(Color::Rgb((uint32_t)hex));
+    }
     int look = cfg.look == prefs::Settings::kFollow ? island.look : cfg.look;
     s.look = look == 2 ? 0 : look;
     s.bg = cfg.look == 3 ? cfg.customBg : island.customBg;
@@ -82,6 +88,19 @@ Theme Look() { // the dock's materials, read fresh at each open: dark, light or 
 
 bool UpdBusy() { return upd == Upd::Checking || upd == Upd::Downloading || upd == Upd::Installed; }
 
+bool UpdMissed() { return upd == Upd::Failed || upd == Upd::Offline || upd == Upd::Unverified; } // a check that didn't get there
+
+Upd Outcome(WPARAM result) { // what the updater answered, as the row shows it
+    switch (result) {
+    case sys::Updater::kInstalled: return Upd::Installed;
+    case sys::Updater::kDownloading: return Upd::Downloading;
+    case sys::Updater::kCurrent: return Upd::Current;
+    case sys::Updater::kOffline: return Upd::Offline;
+    case sys::Updater::kUnverified: return Upd::Unverified;
+    default: return Upd::Failed;
+    }
+}
+
 std::wstring UpdLabel() {
     switch (upd) {
     case Upd::Checking: return L"Checking…";
@@ -89,6 +108,8 @@ std::wstring UpdLabel() {
     case Upd::Installed: return L"Updating to " + updTag + L"…";
     case Upd::Current: return L"Up to date";
     case Upd::Failed: return L"Couldn't reach GitHub";
+    case Upd::Offline: return L"You're offline";
+    case Upd::Unverified: return L"Download not verified";
     default: return L"Check for updates";
     }
 }
@@ -189,7 +210,7 @@ void Paint() {
         if (it.cmd == kUpdate) UpdIcon(c, {r.left + 22, cy}, icon);
         else c.Icon(it.glyph, {r.left + 22, cy}, 19, icon, hot || back);
         bool upRow = it.cmd == kUpdate;
-        if (upRow && upd == Upd::Failed) ink = hot ? kDanger : t.textDim;
+        if (upRow && UpdMissed()) ink = hot ? kDanger : t.textDim;
         c.Text(upRow ? UpdLabel() : it.label, {r.left + 44, r.top, r.right - (upRow ? 56 : 12), r.bottom}, back ? Weight::Medium : Weight::Regular, 13, ink); // only the update row keeps room for its version
         if (upRow) UpdRow(c, t, r, cy);
     }
@@ -296,7 +317,7 @@ void Show(HWND owner, bool rest) { // at the cursor, above it unless there's no 
     GetCursorPos(&p);
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
-    if (upd == Upd::Current || upd == Upd::Failed) upd = Upd::Idle; // the last answer is old news
+    if (upd == Upd::Current || UpdMissed()) upd = Upd::Idle; // the last answer is old news
     resting = rest;
     items = rest ? kRestItems : kDockItems;
     count = rest ? (int)(sizeof(kRestItems) / sizeof(kRestItems[0])) : (int)(sizeof(kDockItems) / sizeof(kDockItems[0]));
@@ -359,13 +380,12 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g) PostQuitMessage(2); // the new one starts in its place, still resting
             break;
         case sys::Updater::kDownloading: updTag = updater->Applied(), SetUpd(Upd::Downloading); break;
-        case sys::Updater::kCurrent: SetUpd(Upd::Current); break;
-        default: SetUpd(Upd::Failed); break;
+        default: SetUpd(Outcome(wp)); break;
         }
         return 0;
     case WM_TIMER:
         if (wp == kUpdateTimer) {
-            updater->Check(hwnd, WM_APP_UPD);
+            if (prefs::ReadNum(prefs::kAutoUpdate, 1)) updater->Check(hwnd, WM_APP_UPD); // off: only when asked, from the dashboard
             SetCoalescableTimer(hwnd, kUpdateTimer, kUpdateEveryMs, nullptr, 60 * 1000);
         }
         return 0;
@@ -401,7 +421,7 @@ int Run(HINSTANCE instance) {
     AddIcon();
     SetTimer(host, kUpdateTimer, kUpdateFirstMs, nullptr);
     sys::SetEco(true); // nothing here is ever in a hurry
-    gfx::GiveBack();
+    gfx::GiveHeap(), gfx::GivePages();
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
@@ -420,7 +440,7 @@ void ShowMenu(HWND owner) { Show(owner, false); }
 
 void Note(WPARAM result, const std::wstring& tag) {
     if (!tag.empty()) updTag = tag;
-    SetUpd(result == sys::Updater::kInstalled ? Upd::Installed : result == sys::Updater::kDownloading ? Upd::Downloading : result == sys::Updater::kCurrent ? Upd::Current : Upd::Failed);
+    SetUpd(Outcome(result));
 }
 
 }

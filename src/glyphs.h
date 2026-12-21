@@ -10,7 +10,7 @@ constexpr int Leaderboard = 0xF20C; // the scores widget's icon: a podium. the t
 constexpr int Play = 0xE037, Pause = 0xE034, Next = 0xE044, Prev = 0xE045; // media transport
 constexpr int Shuffle = 0xE043, Repeat = 0xE040, RepeatOne = 0xE041;
 constexpr int Wifi = 0xE63E, WifiOff = 0xE648, Bluetooth = 0xE1A7, BluetoothOff = 0xE1A9;
-constexpr int Coffee = 0xEFEF, Mic = 0xE029, MicOff = 0xE02B;
+constexpr int Coffee = 0xEFEF, Mic = 0xE029, MicOff = 0xE02B, Camera = 0xE04B;
 constexpr int Eco = 0xEA35, Balance = 0xEAF6, Bolt = 0xEA0B;
 constexpr int Headphones = 0xE310, Speaker = 0xE32D;
 constexpr int VolumeUp = 0xE050, VolumeOff = 0xE04F, Bright = 0xE518;

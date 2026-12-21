@@ -12,6 +12,7 @@ struct Input {
     bool down = false;
     bool pressed = false; // edge flags, true for one frame only
     bool released = false;
+    bool lost = false; // that release was no one's: it ends a drag but clicks nothing
     D2D1_POINT_2F pressPos = {-1e6f, -1e6f}; // where the press began, for capture test
     float wheel = 0; // notches, consumed by first widget under mouse
     bool rclick = false; // right button released this frame
@@ -36,8 +37,8 @@ public:
 
     // the keyboard, and a screen reader pressing on its behalf
     void Tab(int dir); // the next or previous control, in the order they're drawn
-    void Fire(uint32_t id) { fire = id; } // pressed, next frame
-    void FireFocus() { fire = focus; }
+    void Fire(uint32_t id) { fire = id; said = true; } // pressed by a reader, next frame
+    void FireFocus() { fire = focus; said = false; } // by a key
     void KeyHold(bool on) { keyHeld = on; } // enter or space stays down: a hold-to-confirm fills
     void FocusOn(uint32_t id) { focus = id; reveal = true; }
     void Unfocus() { focus = 0; keyHeld = false; reveal = false; }
@@ -62,6 +63,8 @@ public:
     Canvas& C() { return *canvas; }
     const Input& In() const { return in; }
     float Dt() const { return dt; }
+    void Passed(float s) { real = s; } // after begin
+    float Real() const { return real; } // the time since the last frame, also where dt is held to one refresh: for what follows sound, not for easings
     double Now() const { return now; }
 
     bool Busy() const { return animating; } // true = schedule next frame now
@@ -85,7 +88,7 @@ public:
 
     static uint32_t Id(const char* s, int index = 0); // hashed string id, stable across frames
 
-    float Smooth(uint32_t id, float target, float rate = 16); // exp ease toward target, snaps on first use
+    float Smooth(uint32_t id, float target, float rate = 16, float eps = 0.0005f); // exp ease toward target, snaps on first use; eps: near enough to stop, wider for a place in dips than for a 0..1 fade
     float SmoothFrom(uint32_t id, float target, float initial, float rate = 16);
     float Soft(uint32_t id, float target); // starts at 0, flags ambient not busy
     float Env(uint32_t id, float target); // fast attack, slow decay (audio levels)
@@ -105,12 +108,13 @@ private:
     uint32_t focus = 0, fire = 0, stepId = 0, setId = 0;
     int stepDir = 0;
     float setTo = 0;
+    bool said = false; // fire came from a screen reader, which can't hold a button down
     bool keyHeld = false, reveal = false, listening = false, inList = false;
     uint32_t lastHover = 0;
     D2D1_MATRIX_3X2_F frameXf = D2D1::IdentityMatrix();
     Canvas* canvas = nullptr;
     Input in;
-    float dt = 0;
+    float dt = 0, real = 0;
     double now = 0;
     bool animating = false, ambient = false, hand = false, claimed = false, blocked = false;
     uint32_t active = 0;

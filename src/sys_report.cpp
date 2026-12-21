@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <string>
 
+#include "mem.h"
 #include "prefs.h"
 #include "version.h"
 
@@ -18,7 +19,7 @@ constexpr int kUnset = -1;
 // plain numbers only, named one by one: text settings hold places, notes and screen names, and anything not on this list stays out of a report
 constexpr const wchar_t* kShared[] = {L"Look", L"Accent", L"Opacity", L"GlassBlur", L"Size", L"Pills", L"Launcher", L"Room", L"Mods", L"Song", L"WinKeys", L"Adaptive", L"TrayApps",
                                       L"StartIcon", L"Edge", L"Align", L"Screens", L"HoverPlay", L"Date", L"Clock24", L"Widgets", L"CrashAt", L"A11yContrast", L"A11yKeys", L"A11yReader",
-                                      L"A11yText", L"A11yFollowText"};
+                                      L"A11yText", L"A11yFollowText", L"AccentWindows", L"ReduceMotion", L"Hud"};
 
 std::wstring Lower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return (wchar_t)std::towlower(c); });
@@ -90,6 +91,14 @@ std::wstring GraphicsName() {
     return L"unknown";
 }
 
+const wchar_t* MemLevel() { // which caches and effects this pc gets
+    switch (mem::Now()) {
+    case mem::Small: return L"small";
+    case mem::Tight: return L"tight";
+    default: return L"roomy";
+    }
+}
+
 std::wstring Pc() {
     RTL_OSVERSIONINFOW os{};
     os.dwOSVersionInfoSize = sizeof(os);
@@ -102,7 +111,7 @@ std::wstring Pc() {
     constexpr float kDefaultDpi = 96;
     UINT dpi = GetDpiForSystem();
     std::wstring s = L"Windows: " + std::to_wstring(os.dwMajorVersion) + L"." + std::to_wstring(os.dwMinorVersion) + L"." + std::to_wstring(os.dwBuildNumber) + L"\r\n";
-    s += L"Memory: " + std::to_wstring(mem.ullTotalPhys / kMb) + L" MB, " + std::to_wstring(mem.ullAvailPhys / kMb) + L" MB free\r\n";
+    s += L"Memory: " + std::to_wstring(mem.ullTotalPhys / kMb) + L" MB, " + std::to_wstring(mem.ullAvailPhys / kMb) + L" MB free, " + MemLevel() + L"\r\n";
     s += L"Graphics: " + GraphicsName() + L"\r\n";
     s += L"Screens: " + std::to_wstring(GetSystemMetrics(SM_CMONITORS)) + L", main " + std::to_wstring(GetSystemMetrics(SM_CXSCREEN)) + L"x" + std::to_wstring(GetSystemMetrics(SM_CYSCREEN)) + L" at " +
          std::to_wstring((int)(dpi * 100 / kDefaultDpi + 0.5f)) + L"%\r\n";

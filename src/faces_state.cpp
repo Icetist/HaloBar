@@ -52,6 +52,7 @@ const DYNAMIC_TIME_ZONE_INFORMATION* ZoneOf(const std::wstring& city) { // looke
 double Tick() { return (double)GetTickCount64() / 1000; }
 
 double timerEnd = 0, timerHeld = -1; // running: ends at timerEnd; paused: timerHeld seconds left
+double timerLength = 0; // seconds, kept: its face draws every second and mustn't read the registry for it. 0: not read yet
 double watchFrom = 0, watchHeld = 0; // running: since watchFrom, plus what was held
 bool watchOn = false;
 std::vector<double> laps;
@@ -139,30 +140,46 @@ std::wstring Offset(const std::wstring& city) {
 }
 
 double TimerLength() {
-    int seconds = duration::Parse(feeds::Setting("timer.min")); // 20 is minutes, as it always was; 1h 30m, 90s and 1:30 too
-    return seconds > 0 ? seconds : kDefaultTimerMin * 60.0;
+    if (timerLength <= 0) {
+        int seconds = duration::Parse(feeds::Setting("timer.min")); // 20 is minutes, as it always was; 1h 30m, 90s and 1:30 too
+        timerLength = seconds > 0 ? seconds : kDefaultTimerMin * 60.0;
+    }
+    return timerLength;
 }
 
-bool TimerRunning() { return timerEnd > 0; }
+void TimerLengthChanged() { timerLength = 0; }
 
-double TimerLeft() {
-    TimerCheck();
+bool TimerRunning() { return timerEnd > 0; }
+double TimerEndsAt() { return timerEnd; }
+double TimerHeld() { return timerEnd > 0 ? -1 : timerHeld; }
+
+void TimerRestore(double left, bool running) {
+    timerEnd = running ? Tick() + left : 0;
+    timerHeld = running ? -1 : left;
+}
+
+double TimerLeft() { // it may have just run out: only TimerCheck ends it, outside of a frame
     if (timerEnd > 0) return (std::max)(0.0, timerEnd - Tick());
     return timerHeld >= 0 ? timerHeld : TimerLength();
 }
 
 void TimerToggle() {
-    if (timerEnd > 0) timerHeld = (std::max)(0.0, timerEnd - Tick()), timerEnd = 0;
+    if (timerEnd > 0 && Tick() >= timerEnd) return; // ran out this very moment: its bell is on the way
+    if (timerEnd > 0) timerHeld = timerEnd - Tick(), timerEnd = 0;
     else timerEnd = Tick() + (timerHeld > 0 ? timerHeld : TimerLength()), timerHeld = -1;
+}
+
+void TimerStart(int minutes) {
+    if (minutes > 0) feeds::SetSetting("timer.min", std::to_wstring(minutes)), timerLength = minutes * 60.0;
+    timerEnd = Tick() + TimerLength(), timerHeld = -1;
 }
 
 void TimerReset() { timerEnd = 0, timerHeld = -1; }
 
-void TimerCheck() {
-    if (timerEnd > 0 && Tick() >= timerEnd) {
-        timerEnd = 0, timerHeld = -1;
-        MessageBeep(MB_ICONASTERISK);
-    }
+bool TimerCheck() {
+    if (timerEnd <= 0 || Tick() < timerEnd) return false;
+    TimerReset();
+    return true;
 }
 
 double WatchSeconds() { return watchHeld + (watchOn ? Tick() - watchFrom : 0); }
@@ -273,5 +290,7 @@ void DrawPhoto(Canvas& c, const Theme& t, const D2D1_RECT_F& r) {
 }
 
 void NextPhoto() { LoadPhoto(); }
+
+void ForgetPhoto() { photo.Reset(), photoOwner = nullptr; } // the owner's address may come back as another device's
 
 }
